@@ -322,27 +322,70 @@ func TestLiveMetaLabels(t *testing.T) {
 // fallback, every delivered-cohort panel in 01-delivery.yaml rendered empty
 // while `jai metrics cycle_time` reported numbers over the same data.
 func TestLiveDeliveredCohortUnconfiguredFallback(t *testing.T) {
-	dbPath := buildFixtureDB(t)                            // self-skips when duckdb is absent
-	engine, err := NewEngine(EngineConfig{DBPath: dbPath}) // no DoneResolutions
-	if err != nil {
-		t.Fatalf("NewEngine: %v", err)
-	}
-	t.Cleanup(func() { engine.Close() })
+	dbPath := buildFixtureDB(t) // self-skips when duckdb is absent
 
-	w := NewWhitelist([]string{"ROX"})
-	sql, err := w.Build(QueryParams{Measure: "throughput", Slice: "none", Cohort: "delivered"})
-	if err != nil {
-		t.Fatalf("delivered build: %v", err)
-	}
-	rows, err := engine.Query(sql)
-	if err != nil {
-		t.Fatalf("delivered query: %v", err)
-	}
-	if len(rows) != 1 {
-		t.Fatalf("slice=none must return exactly one aggregate row, got %d", len(rows))
-	}
-	if n, _ := rows[0]["n"].(float64); n != 4 {
-		t.Fatalf("unconfigured delivered cohort must count all 4 resolved fixture issues (incl. 'Abandoned'), got %v", rows[0]["n"])
+	for _, tc := range []struct {
+		name      string
+		doneRes   []string
+		wantN     float64
+		wantLabel string
+	}{
+		{
+			name:      "unconfigured_includes_all_resolved",
+			doneRes:   nil,
+			wantN:     4,
+			wantLabel: "Delivered (includes non-delivery resolutions)",
+		},
+		{
+			name:      "configured_excludes_non_delivery",
+			doneRes:   []string{"Done"},
+			wantN:     3,
+			wantLabel: "Delivered",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			engine, err := NewEngine(EngineConfig{DBPath: dbPath, DoneResolutions: tc.doneRes})
+			if err != nil {
+				t.Fatalf("NewEngine: %v", err)
+			}
+			projects, err := FetchProjects(engine)
+			if err != nil {
+				engine.Close()
+				t.Fatalf("FetchProjects: %v", err)
+			}
+			srv := NewServer(engine, projects, int64(7))
+			ts := httptest.NewServer(srv.Handler())
+			t.Cleanup(func() { ts.Close(); engine.Close() })
+
+			status, body := getJSON(t, ts.URL+"/q?measure=throughput&slice=none&cohort=delivered")
+			if status != 200 {
+				t.Fatalf("/q status = %d: %+v", status, body)
+			}
+			rows, _ := body["rows"].([]any)
+			if len(rows) != 1 {
+				t.Fatalf("slice=none must return exactly one aggregate row, got %d", len(rows))
+			}
+			row, _ := rows[0].(map[string]any)
+			if n, _ := row["n"].(float64); n != tc.wantN {
+				t.Fatalf("delivered cohort n = %v, want %v", row["n"], tc.wantN)
+			}
+
+			status, meta := getJSON(t, ts.URL+"/meta")
+			if status != 200 {
+				t.Fatalf("/meta status = %d: %+v", status, meta)
+			}
+			cohorts, _ := meta["cohorts"].([]any)
+			gotLabel := ""
+			for _, c := range cohorts {
+				obj, _ := c.(map[string]any)
+				if obj["value"] == "delivered" {
+					gotLabel, _ = obj["label"].(string)
+				}
+			}
+			if gotLabel != tc.wantLabel {
+				t.Fatalf("/meta delivered label = %q, want %q", gotLabel, tc.wantLabel)
+			}
+		})
 	}
 }
 
