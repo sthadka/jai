@@ -54,6 +54,8 @@ SET VARIABLE g = (SELECT generation FROM jai.metrics_active_generation WHERE id 
 -- edited: when the config omits done_resolutions entirely, the engine binds
 -- done_res_set=false and the delivered cohort falls back to all resolved issues
 -- (mirroring the Go policy: unconfigured => "includes non-delivery resolutions").
+-- If clearing done_res to an empty list, use CAST([] AS VARCHAR[]) so DuckDB
+-- binds VARCHAR[] rather than INTEGER[].
 SET VARIABLE done_res_set = true;
 SET VARIABLE done_res = ['Done', 'Done-Errata'];
 

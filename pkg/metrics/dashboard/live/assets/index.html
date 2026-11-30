@@ -600,7 +600,7 @@ function buildDashboard(d) {
     if (panel.chart === "number") {
       const el = document.createElement("div");
       el.className = "tile";
-      el.innerHTML = `<div class="tile-val">…</div><div class="tile-label">${measureLabel(panel.measure)} · ${statLabel(panel)}</div>`;
+      el.innerHTML = `<div class="tile-val">…</div><div class="tile-label">${tileLabel(panel)}</div>`;
       tilesRow.appendChild(el);
       tilePanels.push({ panel, el });
       continue;
@@ -645,6 +645,14 @@ function buildDashboard(d) {
     chartPanels.push({ panel, chart, statusEl: status, sqlPre: det.querySelector("pre") });
     chart.on("click", p => openIssues(panel, p));
   }
+}
+function tileLabel(panel) {
+  const parts = [measureLabel(panel.measure), statLabel(panel)];
+  const d = panel.defaults || {};
+  if (d.cohort === "delivered" && COHORT_LABEL.delivered && COHORT_LABEL.delivered !== "Delivered") {
+    parts.push(COHORT_LABEL.delivered);
+  }
+  return parts.join(" · ");
 }
 function panelMeta(panel) {
   const parts = [measureLabel(panel.measure)];
@@ -740,7 +748,7 @@ async function refreshTiles() {
         if (d) chip = `<span class="delta">${d.up ? "▲" : "▼"} ${d.pct}%</span>`;
       }
       tp.el.innerHTML = `<div class="tile-val">${text}</div>` +
-        `<div class="tile-label">${measureLabel(tp.panel.measure)} · ${statLabel(tp.panel)}</div>` + chip;
+        `<div class="tile-label">${tileLabel(tp.panel)}</div>` + chip;
     } catch (e) {
       tp.el.innerHTML = `<div class="tile-val">—</div><div class="tile-label">${escapeHTML(e.message)}</div>`;
     }

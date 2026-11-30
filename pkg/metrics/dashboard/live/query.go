@@ -449,8 +449,14 @@ func (w *Whitelist) BuildIssues(raw QueryParams, sliceVal, segVal string, limit 
 // out of its quotes. (Client-derived values also pass a whitelist first.)
 func sqlEscape(s string) string { return strings.ReplaceAll(s, "'", "''") }
 
-// sqlStringList renders a Go slice as a DuckDB list literal: ['a', 'b'].
+// sqlStringList renders a Go slice as a DuckDB VARCHAR[] list literal: ['a', 'b'].
+// An empty slice must be explicitly typed as VARCHAR[] because DuckDB binds an
+// untyped `[]` literal as INTEGER[], which causes a Binder Error in
+// `list_contains(getvariable(...), varchar_col)` even under a short-circuited OR.
 func sqlStringList(items []string) string {
+	if len(items) == 0 {
+		return "CAST([] AS VARCHAR[])"
+	}
 	parts := make([]string, len(items))
 	for i, it := range items {
 		parts[i] = "'" + sqlEscape(it) + "'"
@@ -571,11 +577,16 @@ func DimensionOptions() []LabelOption {
 	return labelOptions(sortedKeys(dimensionKeys()), dimensionLabels)
 }
 
-// CohortOptions returns the available Explore cohort choices with labels. When
+// CohortOptions returns the available Explore cohort choices with default labels.
+func CohortOptions() []LabelOption {
+	return CohortOptionsFor(true)
+}
+
+// CohortOptionsFor returns the available Explore cohort choices with labels. When
 // genuineDelivery is false (done_resolutions unconfigured), the delivered cohort
 // runs over all resolved issues and its label carries the same caveat the CLI
 // metrics output uses, so the imprecision is visible at every consumption point.
-func CohortOptions(genuineDelivery bool) []LabelOption {
+func CohortOptionsFor(genuineDelivery bool) []LabelOption {
 	opts := labelOptions(sortedKeys(cohortKeys()), cohortLabels)
 	if !genuineDelivery {
 		for i, o := range opts {

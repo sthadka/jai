@@ -131,29 +131,42 @@ func TestBuildDeliveredCohortFallback(t *testing.T) {
 	}
 }
 
+// TestSQLStringListEmptyTypedVarchar proves an empty slice renders as a typed
+// VARCHAR[] literal so DuckDB does not infer INTEGER[] and fail list_contains.
+func TestSQLStringListEmptyTypedVarchar(t *testing.T) {
+	if got := sqlStringList(nil); got != "CAST([] AS VARCHAR[])" {
+		t.Fatalf("sqlStringList(nil) = %q, want CAST([] AS VARCHAR[])", got)
+	}
+	if got := sqlStringList([]string{"Done"}); got != "['Done']" {
+		t.Fatalf("sqlStringList([Done]) = %q, want ['Done']", got)
+	}
+}
+
 // TestCohortOptionsCaveatLabel proves the /meta cohort vocabulary carries the
 // "includes non-delivery resolutions" caveat exactly when the delivered cohort
-// is not restricted to configured genuine-delivery resolutions.
+// is not restricted to configured genuine-delivery resolutions, while the
+// zero-arg CohortOptions() retains the default label for API compatibility.
 func TestCohortOptionsCaveatLabel(t *testing.T) {
 	for _, tc := range []struct {
-		genuine bool
-		want    string
+		name string
+		opts []LabelOption
+		want string
 	}{
-		{true, "Delivered"},
-		{false, "Delivered (includes non-delivery resolutions)"},
+		{"default", CohortOptions(), "Delivered"},
+		{"genuine=true", CohortOptionsFor(true), "Delivered"},
+		{"genuine=false", CohortOptionsFor(false), "Delivered (includes non-delivery resolutions)"},
 	} {
-		opts := CohortOptions(tc.genuine)
 		found := false
-		for _, o := range opts {
+		for _, o := range tc.opts {
 			if o.Value == "delivered" {
 				found = true
 				if o.Label != tc.want {
-					t.Fatalf("CohortOptions(%t) delivered label = %q, want %q", tc.genuine, o.Label, tc.want)
+					t.Fatalf("%s delivered label = %q, want %q", tc.name, o.Label, tc.want)
 				}
 			}
 		}
 		if !found {
-			t.Fatalf("CohortOptions(%t) missing the delivered option", tc.genuine)
+			t.Fatalf("%s missing the delivered option", tc.name)
 		}
 	}
 }

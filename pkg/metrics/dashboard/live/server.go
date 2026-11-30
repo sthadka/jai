@@ -41,8 +41,9 @@ type Server struct {
 	// deliveredGenuine records whether the delivered cohort is restricted to the
 	// configured genuine-delivery resolutions (done_resolutions set). When false
 	// the cohort covers all resolved issues and /meta labels it with the CLI's
-	// "includes non-delivery resolutions" caveat. Defaults to true; set by the
-	// CLI from Policy.DoneResolutionsConfigured().
+	// "includes non-delivery resolutions" caveat. Initialized from engine when
+	// non-nil (defaulting to true for engine-less tests); can be overridden via
+	// SetDeliveredGenuine.
 	deliveredGenuine bool
 	// jiraBaseURL is the Jira site root (trailing slash trimmed) used by the SPA to
 	// build /browse/<key> links for drill-through issue lists. Empty = no links.
@@ -62,6 +63,10 @@ type Server struct {
 
 // NewServer wires routes over the given engine and active-generation metadata.
 func NewServer(engine *Engine, projects []string, generation any) *Server {
+	deliveredGenuine := true
+	if engine != nil {
+		deliveredGenuine = engine.DoneResolutionsConfigured()
+	}
 	s := &Server{
 		engine:           engine,
 		whitelist:        NewWhitelist(projects),
@@ -70,7 +75,7 @@ func NewServer(engine *Engine, projects []string, generation any) *Server {
 		mux:              http.NewServeMux(),
 		specDirs:         specs.DefaultDirs(),
 		caps:             map[string]bool{},
-		deliveredGenuine: true,
+		deliveredGenuine: deliveredGenuine,
 		csrfToken:        newCSRFToken(),
 	}
 	s.routes()
@@ -191,7 +196,7 @@ func (s *Server) handleMeta(w http.ResponseWriter, r *http.Request) {
 		"measures":      MeasureOptions(),
 		"dimensions":    DimensionOptions(),
 		"grains":        GrainOptions(),
-		"cohorts":       CohortOptions(s.deliveredGenuine),
+		"cohorts":       CohortOptionsFor(s.deliveredGenuine),
 		"jira_base_url": s.jiraBaseURL,
 		"csrf_token":    s.exploreToken(),
 	})

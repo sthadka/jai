@@ -68,13 +68,18 @@ type EngineConfig struct {
 // ATTACHed READ_ONLY. Queries are serialized over a single stdin/stdout pipe;
 // holding one process is lower latency than a subprocess per query.
 type Engine struct {
-	cmd    *exec.Cmd
-	stdin  io.WriteCloser
-	out    *bufio.Reader
-	stderr *syncBuffer
-	mu     sync.Mutex
-	closed bool
+	cmd        *exec.Cmd
+	stdin      io.WriteCloser
+	out        *bufio.Reader
+	stderr     *syncBuffer
+	mu         sync.Mutex
+	closed     bool
+	doneResSet bool
 }
+
+// DoneResolutionsConfigured reports whether the engine was configured with at
+// least one genuine-delivery resolution (mirroring Policy.DoneResolutionsConfigured).
+func (e *Engine) DoneResolutionsConfigured() bool { return e.doneResSet }
 
 // NewEngine locates the duckdb binary, starts it, and runs the ATTACH + setup
 // boilerplate (mirrors docs/attach.sql). It returns ErrDuckDBNotFound when no
@@ -134,8 +139,15 @@ func (e *Engine) setup(cfg EngineConfig) error {
 	// delivered cohort falls back to all resolved issues — mirroring the
 	// build-side semantics — so an unconfigured metrics section renders the
 	// delivery dashboard over resolved data instead of empty graphs.
-	fmt.Fprintf(&b, "SET VARIABLE done_res_set = %t;\n", len(cfg.DoneResolutions) > 0)
-	b.WriteString("SET VARIABLE done_res = " + sqlStringList(cfg.DoneResolutions) + ";\n")
+	doneRes := make([]string, 0, len(cfg.DoneResolutions))
+	for _, r := range cfg.DoneResolutions {
+		if r = strings.TrimSpace(r); r != "" {
+			doneRes = append(doneRes, r)
+		}
+	}
+	e.doneResSet = len(doneRes) > 0
+	fmt.Fprintf(&b, "SET VARIABLE done_res_set = %t;\n", e.doneResSet)
+	b.WriteString("SET VARIABLE done_res = " + sqlStringList(doneRes) + ";\n")
 	b.WriteString("SET VARIABLE blocker_links = " + sqlStringList(cfg.BlockerLinkTypes) + ";\n")
 	// Session hardening for the free-form /explore/* SQL path (see
 	// docs/query-driven-explore-design.md §6, §10.1). Order matters: the ATTACH
