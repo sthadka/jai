@@ -1,5 +1,14 @@
 # Changelog
 
+## [7.0.1](https://github.com/sthadka/jai/compare/v7.0.0...v7.0.1) (2026-11-30)
+
+
+### Bug Fixes
+
+* **cli:** guard nil Metrics config in dashboard capabilities ([b0dbe2c](https://github.com/sthadka/jai/commit/b0dbe2c13f87e134cc50049cb27acafec8eaca85))
+* **metrics:** fall back delivered cohort to all-resolved when done_resolutions unconfigured ([df4ffc7](https://github.com/sthadka/jai/commit/df4ffc7ac166da1b7eea61811e5a79b420537860))
+* **metrics:** type empty DuckDB lists as VARCHAR[] and preserve CohortOptions API ([0a61060](https://github.com/sthadka/jai/commit/0a6106030a1ca03ec83c55b7096b3a91b42f9399))
+
 ## [7.0.0](https://github.com/sthadka/jai/compare/v6.3.0...v7.0.0) (2026-11-24)
 
 
