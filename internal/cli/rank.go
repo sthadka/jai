@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"fmt"
+	"os"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -56,6 +57,9 @@ sync.reconcile_interval are skipped; use --force to run regardless.`,
 		}
 		if err := app.engine.Sync.DiscoverFields(ctx, overrides); err != nil {
 			return fmt.Errorf("discovering fields: %w", err)
+		}
+		if err := app.engine.Sync.SyncPriorities(ctx); err != nil {
+			fmt.Fprintf(os.Stderr, "warning: priority sync failed: %v\n", err)
 		}
 
 		interval := app.engine.Config.Sync.ReconcileInterval
