@@ -30,6 +30,49 @@ func newTestEngine(t *testing.T, srvURL string) *Engine {
 	return New(database, client, &config.Config{})
 }
 
+func TestSyncPriorities(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/rest/api/3/priority" {
+			http.NotFound(w, r)
+			return
+		}
+		_ = json.NewEncoder(w).Encode([]map[string]string{
+			{"id": "1", "name": "Highest"},
+			{"id": "2", "name": "High"},
+			{"id": "3", "name": "Low"},
+		})
+	}))
+	defer srv.Close()
+
+	e := newTestEngine(t, srv.URL)
+	if err := e.SyncPriorities(context.Background()); err != nil {
+		t.Fatalf("SyncPriorities: %v", err)
+	}
+
+	rows, err := e.db.Query(`SELECT name FROM priorities ORDER BY rank`)
+	if err != nil {
+		t.Fatalf("query priorities: %v", err)
+	}
+	defer rows.Close()
+	var got []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			t.Fatalf("scan: %v", err)
+		}
+		got = append(got, name)
+	}
+	want := []string{"Highest", "High", "Low"}
+	if len(got) != len(want) {
+		t.Fatalf("expected %v, got %v", want, got)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("row %d = %q, want %q", i, got[i], want[i])
+		}
+	}
+}
+
 func TestVerifyAuth_OK(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(jira.MySelf{DisplayName: "Test User"})
