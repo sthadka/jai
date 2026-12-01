@@ -239,6 +239,22 @@ func (e *Engine) SyncProjects(ctx context.Context) {
 	}
 }
 
+// SyncPriorities fetches the instance's priority list (served in configured
+// rank order — the order JQL ORDER BY priority uses) and replaces the
+// priorities table, so admin reorders and deletions land on the next sync.
+// One unpaginated call.
+func (e *Engine) SyncPriorities(ctx context.Context) error {
+	ps, err := e.client.Priorities(ctx)
+	if err != nil {
+		return fmt.Errorf("fetching priorities: %w", err)
+	}
+	rows := make([]*db.Priority, len(ps))
+	for i, p := range ps {
+		rows[i] = &db.Priority{JiraID: p.ID, Name: p.Name, Rank: p.Rank, StatusColor: p.StatusColor}
+	}
+	return e.db.ReplacePriorities(rows)
+}
+
 // DiscoverFields fetches field metadata from Jira and populates field_map.
 func (e *Engine) DiscoverFields(ctx context.Context, overrides map[string]string) error {
 	fields, err := e.client.Fields(ctx)

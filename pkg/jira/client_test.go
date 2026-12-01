@@ -102,6 +102,42 @@ func TestFields(t *testing.T) {
 	}
 }
 
+// Priorities are served in rank order; Rank is derived from list position.
+func TestPriorities(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/rest/api/3/priority" {
+			http.NotFound(w, r)
+			return
+		}
+		_ = json.NewEncoder(w).Encode([]map[string]string{
+			{"id": "1", "name": "Highest", "statusColor": "#ff0000", "description": "drop everything"},
+			{"id": "2", "name": "High", "statusColor": "#ff3300", "description": ""},
+			{"id": "3", "name": "Low", "statusColor": "#00ff00", "description": ""},
+		})
+	}))
+	defer srv.Close()
+
+	client := newTestClient(srv)
+	ps, err := client.Priorities(context.Background())
+	if err != nil {
+		t.Fatalf("Priorities: %v", err)
+	}
+	if len(ps) != 3 {
+		t.Fatalf("expected 3 priorities, got %d", len(ps))
+	}
+	for i, w := range []string{"Highest", "High", "Low"} {
+		if ps[i].Name != w {
+			t.Errorf("ps[%d].Name = %q, want %q", i, ps[i].Name, w)
+		}
+		if ps[i].Rank != i {
+			t.Errorf("ps[%d].Rank = %d, want %d (list position)", i, ps[i].Rank, i)
+		}
+	}
+	if ps[0].StatusColor != "#ff0000" {
+		t.Errorf("ps[0].StatusColor = %q, want #ff0000", ps[0].StatusColor)
+	}
+}
+
 func TestSearchAll(t *testing.T) {
 	callCount := 0
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

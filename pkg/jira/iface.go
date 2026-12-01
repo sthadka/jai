@@ -38,6 +38,7 @@ type JiraClient interface {
 	GetSprints(ctx context.Context, boardID int) ([]Sprint, error)
 	GetTransitions(ctx context.Context, issueKey string) ([]*Transition, error)
 	MySelf(ctx context.Context) (*MySelf, error)
+	Priorities(ctx context.Context) ([]Priority, error)
 	RemoveWatcher(ctx context.Context, issueKey, accountID string) error
 	ResolveAccountID(ctx context.Context, identifier string) (string, error)
 	SearchAll(ctx context.Context, jql string, fields []string) func(yield func([]*Issue, error) bool)

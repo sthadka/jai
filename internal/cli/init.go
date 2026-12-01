@@ -268,6 +268,10 @@ func (app *CLI) runInit(cmd *cobra.Command, args []string) error {
 		stepOK("Fields discovered")
 	}
 
+	if err := engine.SyncPriorities(ctx); err != nil {
+		stepWarn("Priority sync: " + err.Error())
+	}
+
 	fmt.Println()
 	stepInfo(fmt.Sprintf("Syncing %d source(s) — this may take a few minutes...", len(sources)))
 	fmt.Println()

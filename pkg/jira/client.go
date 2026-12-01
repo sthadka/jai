@@ -441,6 +441,19 @@ func (c *Client) Fields(ctx context.Context) ([]*Field, error) {
 	return fields, nil
 }
 
+// Priorities fetches the instance's priority list in rank order (a single
+// unpaginated call) and assigns Rank from list position.
+func (c *Client) Priorities(ctx context.Context) ([]Priority, error) {
+	var ps []Priority
+	if err := c.get(ctx, "/rest/api/3/priority", &ps); err != nil {
+		return nil, err
+	}
+	for i := range ps {
+		ps[i].Rank = i
+	}
+	return ps, nil
+}
+
 const (
 	// SearchDefaultMaxResults is the page size for broad/full-field JQL queries.
 	SearchDefaultMaxResults = 100
