@@ -443,7 +443,7 @@ function barOption(panel, rows) {
   const segs = [...new Set(rows.map(r => r.segment))];
   const hasSeg = state.segment && state.segment !== "none" && segs.length > 1 && segs.some(s => s !== "");
   const pts = rows.map(r => ({ x: r.slice, series: r.segment, y: Number(yVal(r, panel) || 0) }));
-  return catBarOption(pts, hasSeg, state.slice === "priority");
+  return catBarOption(pts, hasSeg, panel.slice === "priority");
 }
 
 function lineOption(panel, rows) {
@@ -451,7 +451,7 @@ function lineOption(panel, rows) {
   const segs = [...new Set(rows.map(r => r.segment))];
   const hasSeg = state.segment && state.segment !== "none" && segs.length > 1 && segs.some(s => s !== "");
   const pts = rows.map(r => ({ x: r.slice, series: r.segment, y: Number(yVal(r, panel)) }));
-  return catLineOption(pts, hasSeg, area, state.slice === "priority");
+  return catLineOption(pts, hasSeg, area, panel.slice === "priority");
 }
 function gradient(color) {
   return { color: new echarts.graphic.LinearGradient(0, 0, 0, 1, [{ offset: 0, color: color + "55" }, { offset: 1, color: color + "05" }]) };
@@ -542,7 +542,11 @@ function sqlScatterOption(pts, hasSeg) {
 function scatterOption(panel, rows) {
   const pal = palette();
   const t = theme();
-  const sorted = rows.slice().sort((a, b) => Number(b.p50 || 0) - Number(a.p50 || 0)).slice(0, 40);
+  // Priority slices keep the server's rank order (jai.priorities via /q);
+  // everything else sorts by p50 descending as before.
+  const sorted = (panel.slice === "priority"
+    ? rows.slice()
+    : rows.slice().sort((a, b) => Number(b.p50 || 0) - Number(a.p50 || 0))).slice(0, 40);
   const names = sorted.map(r => r.slice);
   const mk = key => sorted.map((r, i) => [i, r[key] == null ? null : Number(r[key])]);
   const band = sorted.map((r, i) => ({ value: [i, Number(r.p50 || 0), Number(r.p95 || 0)] }));
