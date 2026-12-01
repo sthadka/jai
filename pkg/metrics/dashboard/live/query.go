@@ -258,10 +258,14 @@ func dimSelect(spec dimSpec, alias, grainPart string) (sel, join string) {
 // queryParts holds the validated, shared fragments of a /q query so the aggregate
 // (Build) and the per-cell issue drill (BuildIssues) stay in lockstep.
 type queryParts struct {
-	measure             measureSpec
+	measure           measureSpec
 	sliceSel, sliceJoin string
 	segSel, segJoin     string
-	where               []string
+	where             []string
+	// sliceIsPriority/segIsPriority mark the priority dimension so Build can
+	// order its values by the synced Jira rank (jai.priorities) instead of count.
+	sliceIsPriority bool
+	segIsPriority   bool
 }
 
 // parts validates every token and builds the shared FROM/JOIN/WHERE fragments. It
@@ -339,7 +343,21 @@ func (w *Whitelist) parts(raw QueryParams) (queryParts, error) {
 
 	sliceSel, sliceJoin := dimSelect(sliceSpec, "d0", grainPart)
 	segSel, segJoin := dimSelect(segSpec, "d1", grainPart)
-	return queryParts{measure: m, sliceSel: sliceSel, sliceJoin: sliceJoin, segSel: segSel, segJoin: segJoin, where: where}, nil
+	return queryParts{
+		measure: m, sliceSel: sliceSel, sliceJoin: sliceJoin, segSel: segSel, segJoin: segJoin, where: where,
+		sliceIsPriority: p.Slice == "priority",
+		segIsPriority:   p.Segment == "priority",
+	}, nil
+}
+
+// priorityRankExpr orders a grouped output column (slice/segment) by the synced
+// Jira priority rank. The scalar subquery correlates on the grouped alias,
+// which DuckDB resolves in ORDER BY position; values absent from
+// jai.priorities (empty value, or a pre-first-sync DB) sort after all ranked
+// ones via the COALESCE fallback. TRY_CAST because sqlite_all_varchar scans
+// the rank column as VARCHAR.
+func priorityRankExpr(col string) string {
+	return fmt.Sprintf("COALESCE(TRY_CAST((SELECT pr.rank FROM jai.priorities pr WHERE pr.name = %s) AS BIGINT), 1000000)", col)
 }
 
 // Build validates all tokens and assembles the fixed aggregate SELECT template.
@@ -380,7 +398,21 @@ func (w *Whitelist) Build(raw QueryParams) (string, error) {
 	}
 	b.WriteString("WHERE " + strings.Join(qp.where, "\n  AND ") + "\n")
 	b.WriteString("GROUP BY slice, segment\n")
-	b.WriteString("ORDER BY n DESC\n")
+
+	// Priority values order by the synced Jira rank (jai.priorities, one row
+	// per instance priority in configured order) so the dashboard shows the
+	// natural JQL ORDER BY priority sequence instead of count order. Values
+	// missing from the table (empty, or a pre-first-sync DB) sort last via the
+	// COALESCE fallback; every other dimension keeps ORDER BY n DESC.
+	var orderParts []string
+	if qp.sliceIsPriority {
+		orderParts = append(orderParts, priorityRankExpr("slice"))
+	}
+	if qp.segIsPriority {
+		orderParts = append(orderParts, priorityRankExpr("segment"))
+	}
+	orderParts = append(orderParts, "n DESC")
+	b.WriteString("ORDER BY " + strings.Join(orderParts, ", ") + "\n")
 	b.WriteString("LIMIT 1000")
 	return b.String(), nil
 }

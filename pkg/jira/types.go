@@ -249,6 +249,18 @@ type FieldSchema struct {
 	Custom string `json:"custom"`
 }
 
+// Priority is a Jira priority from /rest/api/3/priority. Jira serves the
+// instance's priorities in configured rank order (the order JQL
+// ORDER BY priority uses); Rank is derived from that list position client-side
+// because the API does not expose an explicit rank field.
+type Priority struct {
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	StatusColor string `json:"statusColor"`
+	Description string `json:"description"`
+	Rank        int    `json:"-"`
+}
+
 // ProjectInfo is a Jira project returned by /rest/api/3/project/{key},
 // /rest/api/3/project/recent, and /rest/api/3/project/search.
 type ProjectInfo struct {

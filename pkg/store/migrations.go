@@ -732,6 +732,19 @@ var migrations = []migration{
 			return nil
 		},
 	},
+	{
+		version:     26,
+		description: "add priorities table (Jira instance priority list with rank)",
+		up: func(tx *sql.Tx) error {
+			_, err := tx.Exec(`CREATE TABLE IF NOT EXISTS priorities (
+				jira_id      TEXT PRIMARY KEY,
+				name         TEXT NOT NULL,
+				rank         INTEGER NOT NULL,
+				status_color TEXT
+			)`)
+			return err
+		},
+	},
 }
 
 // issuesKeyRenameTrigger cascades a key change (issue moved project, or project

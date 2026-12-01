@@ -108,6 +108,38 @@ func TestTranslateOrderBy(t *testing.T) {
 	}
 }
 
+// ORDER BY priority must rank by Jira's configured priority order (the synced
+// priorities table), not alphabetically — matching real JQL semantics.
+func TestTranslateOrderByPriorityRanks(t *testing.T) {
+	r := mustTranslate(t, `project = ROX ORDER BY priority`, translateOpts(SQLite))
+	wantFragments(t, r.SQL,
+		"ORDER BY COALESCE((SELECT p.rank FROM priorities p WHERE p.name = priority), 1000000), priority")
+	if strings.Contains(r.SQL, "priority DESC") {
+		t.Errorf("ASC should not reverse: %s", r.SQL)
+	}
+
+	r = mustTranslate(t, `project = ROX ORDER BY priority DESC`, translateOpts(SQLite))
+	wantFragments(t, r.SQL,
+		"ORDER BY COALESCE((SELECT p.rank FROM priorities p WHERE p.name = priority), 1000000) DESC, priority DESC")
+}
+
+func TestTranslateOrderByPriorityRanksDuckDB(t *testing.T) {
+	r := mustTranslate(t, `project = ROX ORDER BY priority DESC`, translateOpts(DuckDB))
+	wantFragments(t, r.SQL,
+		"ORDER BY COALESCE(TRY_CAST((SELECT p.rank FROM jai.priorities p WHERE p.name = priority) AS BIGINT), 1000000) DESC, priority DESC")
+}
+
+// Non-priority ORDER BY terms must stay plain columns.
+func TestTranslateOrderByOtherColumnsUnchanged(t *testing.T) {
+	r := mustTranslate(t, `project = ROX ORDER BY priority, created DESC`, translateOpts(SQLite))
+	if !strings.Contains(r.SQL, "created DESC") {
+		t.Errorf("created DESC term lost: %s", r.SQL)
+	}
+	if strings.Contains(r.SQL, "priorities p WHERE p.name = created") {
+		t.Errorf("rank subquery leaked into non-priority term: %s", r.SQL)
+	}
+}
+
 func TestTranslateNoWhere(t *testing.T) {
 	r := mustTranslate(t, `ORDER BY key`, translateOpts(SQLite))
 	if strings.Contains(r.SQL, "WHERE") {

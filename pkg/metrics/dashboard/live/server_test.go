@@ -12,7 +12,22 @@ import (
 
 // buildFixtureDB creates a minimal SQLite jai.db (via duckdb's sqlite writer)
 // with the fact tables and a few ROX rows, so the engine has a real DB to attach.
+// The priorities table carries a Jira-like rank (Blocker < High < Low) that
+// intentionally disagrees with issue counts (High: 2, Blocker: 1), so tests can
+// prove ordering comes from rank, not from n DESC.
 func buildFixtureDB(t *testing.T) string {
+	return buildFixtureDBWithOptions(t, `
+CREATE TABLE jai.priorities (jira_id VARCHAR, name VARCHAR, rank BIGINT, status_color VARCHAR);
+INSERT INTO jai.priorities VALUES
+  ('3','Blocker',0,NULL),
+  ('1','High',1,NULL),
+  ('2','Low',2,NULL);
+`)
+}
+
+// buildFixtureDBWithOptions is buildFixtureDB with an extra script appended
+// (pass "" for a fixture with no priorities rows — the pre-sync degraded state).
+func buildFixtureDBWithOptions(t *testing.T, extra string) string {
 	t.Helper()
 	bin, err := exec.LookPath("duckdb")
 	if err != nil {
@@ -40,7 +55,7 @@ CREATE TABLE jai.fact_field_interval (
   entered_at TIMESTAMP, exited_at TIMESTAMP, is_open BIGINT);
 INSERT INTO jai.fact_field_interval VALUES
   (7,'ROX-1','ROX','priority',0,'1','High','', '', TIMESTAMP '2024-01-01', NULL, 1),
-  (7,'ROX-2','ROX','priority',0,'2','Low','',  '', TIMESTAMP '2024-02-01', NULL, 1),
+  (7,'ROX-2','ROX','priority',0,'3','Blocker','',  '', TIMESTAMP '2024-02-01', NULL, 1),
   (7,'ROX-3','ROX','priority',0,'1','High','', '', TIMESTAMP '2024-03-01', NULL, 1);
 CREATE TABLE jai.fact_issue_membership (
   generation BIGINT, issue_key VARCHAR, project VARCHAR, dimension VARCHAR, seq BIGINT,
@@ -54,7 +69,7 @@ INSERT INTO jai.issues VALUES
   ('ROX-2','Add report','platform','Done',        TIMESTAMP '2024-02-01'),
   ('ROX-3','Tune index','data','In Progress',     TIMESTAMP '2024-03-01'),
   ('ROX-4','Retire API','data','Done',            TIMESTAMP '2024-04-01');
-`
+` + extra
 	cmd := exec.Command(bin, ":memory:")
 	cmd.Stdin = strings.NewReader(script)
 	if out, err := cmd.CombinedOutput(); err != nil {
@@ -104,6 +119,79 @@ func TestLiveValidQueryReturnsRows(t *testing.T) {
 	if len(rows) == 0 {
 		t.Fatalf("expected rows, got none: %+v", body)
 	}
+}
+
+// rowStrings extracts the values of a named field from /q rows, in row order.
+func rowStrings(t *testing.T, body map[string]any, field string) []string {
+	t.Helper()
+	rows, _ := body["rows"].([]any)
+	var got []string
+	for _, r := range rows {
+		m, _ := r.(map[string]any)
+		s, _ := m[field].(string)
+		got = append(got, s)
+	}
+	return got
+}
+
+func assertOrder(t *testing.T, got, want []string) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("got %d rows (%v), want %d (%v)", len(got), got, len(want), want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("row %d = %q, want %q (full order: %v)", i, got[i], want[i], got)
+		}
+	}
+}
+
+// TestLivePrioritySliceOrdersByRank proves slice=priority rows come back in
+// Jira rank order, not count order: Blocker ranks above High even though High
+// has more issues in the fixture.
+func TestLivePrioritySliceOrdersByRank(t *testing.T) {
+	ts, _ := newLiveTestServer(t)
+	status, body := getJSON(t, ts.URL+"/q?measure=lead_time&slice=priority&cohort=delivered")
+	if status != 200 {
+		t.Fatalf("expected 200, got %d: %+v", status, body)
+	}
+	assertOrder(t, rowStrings(t, body, "slice"), []string{"Blocker", "High"})
+}
+
+// TestLivePrioritySegmentOrdersByRank proves segment=priority series come back
+// in Jira rank order.
+func TestLivePrioritySegmentOrdersByRank(t *testing.T) {
+	ts, _ := newLiveTestServer(t)
+	status, body := getJSON(t, ts.URL+"/q?measure=lead_time&segment=priority&cohort=delivered")
+	if status != 200 {
+		t.Fatalf("expected 200, got %d: %+v", status, body)
+	}
+	assertOrder(t, rowStrings(t, body, "segment"), []string{"Blocker", "High"})
+}
+
+// TestLivePriorityUnrankedFallsBackToCount proves the degraded state: when the
+// priorities table exists but is empty (pre-first-sync DB — migration 26
+// guarantees the table itself), priority values order by count DESC exactly as
+// before, and the query still succeeds.
+func TestLivePriorityUnrankedFallsBackToCount(t *testing.T) {
+	dbPath := buildFixtureDBWithOptions(t, `
+CREATE TABLE jai.priorities (jira_id VARCHAR, name VARCHAR, rank BIGINT, status_color VARCHAR);
+`)
+	engine, err := NewEngine(EngineConfig{DBPath: dbPath, DoneResolutions: []string{"Done"}})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	t.Cleanup(func() { engine.Close() })
+	srv := NewServer(engine, []string{"ROX"}, int64(7))
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+
+	status, body := getJSON(t, ts.URL+"/q?measure=lead_time&slice=priority&cohort=delivered")
+	if status != 200 {
+		t.Fatalf("expected 200, got %d: %+v", status, body)
+	}
+	// No rank info: High (2 issues) before Blocker (1 issue).
+	assertOrder(t, rowStrings(t, body, "slice"), []string{"High", "Blocker"})
 }
 
 // TestLiveRejectsNonWhitelisted proves /q rejects a non-whitelisted measure with 4xx.

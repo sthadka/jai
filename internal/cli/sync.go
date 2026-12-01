@@ -39,6 +39,9 @@ var syncCmd = &cobra.Command{
 		if err := app.engine.Sync.DiscoverFields(ctx, overrides); err != nil {
 			return fmt.Errorf("discovering fields: %w", err)
 		}
+		if err := app.engine.Sync.SyncPriorities(ctx); err != nil {
+			fmt.Fprintf(os.Stderr, "warning: priority sync failed: %v\n", err)
+		}
 
 		ch, err := app.engine.Sync.Sync(ctx, syncFull, syncResume, syncSourceFlag)
 		if err != nil {

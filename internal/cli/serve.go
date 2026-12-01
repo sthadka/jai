@@ -50,6 +50,9 @@ Examples:
 		if err := app.engine.Sync.DiscoverFields(cmd.Context(), overrides); err != nil {
 			fmt.Fprintf(os.Stderr, "warning: field discovery failed (will retry in background): %v\n", err)
 		}
+		if err := app.engine.Sync.SyncPriorities(cmd.Context()); err != nil {
+			fmt.Fprintf(os.Stderr, "warning: priority sync failed (will retry in background): %v\n", err)
+		}
 
 		// Start background sync worker
 		interval, err := time.ParseDuration(app.engine.Config.Sync.Interval)
