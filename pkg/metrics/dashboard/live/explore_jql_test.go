@@ -37,11 +37,13 @@ CREATE TABLE jai.issues (
   team VARCHAR, created TIMESTAMP, summary VARCHAR, labels VARCHAR);
 INSERT INTO jai.issues VALUES
   ('ROX-1','ROX','Bug','High','Done','platform', TIMESTAMP '2024-01-01','Fix login','["a"]'),
-  ('ROX-2','ROX','Task','Low','In Progress','data', TIMESTAMP '2024-02-01','Add report','["b"]');
+  ('ROX-2','ROX','Task','Low','In Progress','data', TIMESTAMP '2024-02-01','Add report','["b"]'),
+  ('ROX-3','ROX','Bug','Blocker','Done','platform', TIMESTAMP '2024-03-01','Harden API','["c"]');
 CREATE TABLE jai.issue_blobs (issue_key VARCHAR, raw_json VARCHAR, comments_text VARCHAR);
 INSERT INTO jai.issue_blobs VALUES
   ('ROX-1','{"key":"ROX-1"}',NULL),
-  ('ROX-2','{"key":"ROX-2"}',NULL);
+  ('ROX-2','{"key":"ROX-2"}',NULL),
+  ('ROX-3','{"key":"ROX-3"}',NULL);
 CREATE TABLE jai.field_map (jira_name VARCHAR, name VARCHAR, type VARCHAR, item_type VARCHAR, is_column BIGINT);
 INSERT INTO jai.field_map VALUES
   ('Key','key','text','',1),
@@ -53,6 +55,14 @@ INSERT INTO jai.field_map VALUES
   ('Created','created','datetime','',1),
   ('Summary','summary','text','',1),
   ('Labels','labels','array','label',1);
+-- Rank order (Low < Blocker < High) deliberately disagrees with alphabetical
+-- (Blocker < High < Low) and with created order, so the ORDER BY priority
+-- tests prove ranking comes from the priorities table, not string sorting.
+CREATE TABLE jai.priorities (jira_id VARCHAR, name VARCHAR, rank BIGINT, status_color VARCHAR);
+INSERT INTO jai.priorities VALUES
+  ('2','Low',0,NULL),
+  ('3','Blocker',1,NULL),
+  ('1','High',2,NULL);
 `
 	cmd := exec.Command(bin, ":memory:")
 	cmd.Stdin = strings.NewReader(script)
@@ -100,6 +110,53 @@ func postExploreJQL(t *testing.T, url, token, jql string) (int, map[string]any) 
 	var out map[string]any
 	_ = json.NewDecoder(resp.Body).Decode(&out)
 	return resp.StatusCode, out
+}
+
+// TestExploreJQLOrderByPriorityRanks proves JQL ORDER BY priority ranks by the
+// synced Jira priority order end-to-end over DuckDB: Low(rank 0) < Blocker(1) <
+// High(2), which is neither alphabetical nor created order, and DESC reverses it.
+func TestExploreJQLOrderByPriorityRanks(t *testing.T) {
+	if _, err := exec.LookPath("duckdb"); err != nil {
+		t.Skip("duckdb not on PATH; skipping live-engine integration test")
+	}
+	ts := newJQLTestServer(t)
+	_, meta := getJSON(t, ts.URL+"/meta")
+	token, _ := meta["csrf_token"].(string)
+
+	keysFor := func(jql string) []string {
+		t.Helper()
+		code, out := postExploreJQL(t, ts.URL, token, jql)
+		if code != http.StatusOK {
+			t.Fatalf("JQL %q: status = %d, body = %v", jql, code, out)
+		}
+		rows, _ := out["rows"].([]any)
+		keys := make([]string, 0, len(rows))
+		for _, r := range rows {
+			m, _ := r.(map[string]any)
+			k, _ := m["key"].(string)
+			keys = append(keys, k)
+		}
+		return keys
+	}
+
+	if got := keysFor(`project = ROX ORDER BY priority`); !equalStrings(got, []string{"ROX-2", "ROX-3", "ROX-1"}) {
+		t.Errorf("ORDER BY priority = %v, want [ROX-2 ROX-3 ROX-1] (rank order Low<Blocker<High)", got)
+	}
+	if got := keysFor(`project = ROX ORDER BY priority DESC`); !equalStrings(got, []string{"ROX-1", "ROX-3", "ROX-2"}) {
+		t.Errorf("ORDER BY priority DESC = %v, want [ROX-1 ROX-3 ROX-2] (reversed rank order)", got)
+	}
+}
+
+func equalStrings(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // TestExploreJQLHandler is the duckdb-gated end-to-end check: a simple JQL filter

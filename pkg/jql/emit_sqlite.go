@@ -46,3 +46,9 @@ func (sqliteEmitter) textContains(col, pat string, negate bool) string {
 func (sqliteEmitter) arrayContains(col, val string) string {
 	return fmt.Sprintf("EXISTS (SELECT 1 FROM json_each(%s) WHERE value = %s)", col, quote(val))
 }
+
+// priorityRankExpr orders the priority column by the synced Jira rank from the
+// local priorities table. Unranked values share the COALESCE fallback.
+func (sqliteEmitter) priorityRankExpr(col string) string {
+	return fmt.Sprintf("COALESCE((SELECT p.rank FROM priorities p WHERE p.name = %s), 1000000)", col)
+}

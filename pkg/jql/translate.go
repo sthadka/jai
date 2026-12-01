@@ -119,6 +119,10 @@ type emitter interface {
 	dateCompareLiteral(col, op, ts string) string
 	// textContains renders a case-insensitive substring match (negated when set).
 	textContains(col, pat string, negate bool) string
+	// priorityRankExpr renders an expression ordering the priority column by
+	// the synced Jira rank (priorities table) instead of alphabetically,
+	// matching real JQL ORDER BY priority semantics.
+	priorityRankExpr(col string) string
 	// arrayContains renders a JSON-array membership test.
 	arrayContains(col, val string) string
 }
@@ -159,7 +163,7 @@ func emit(rq *ResolvedQuery, opts Options) (Result, error) {
 
 	if len(rq.OrderBy) > 0 {
 		b.WriteString(" ORDER BY ")
-		b.WriteString(orderBy(rq.OrderBy))
+		b.WriteString(orderBy(e, rq.OrderBy))
 	}
 
 	return Result{SQL: b.String(), Columns: cols}, nil
@@ -226,13 +230,25 @@ func referencedColumns(rq *ResolvedQuery) []string {
 }
 
 // orderBy renders the resolved ORDER BY terms. ASC (the default) is omitted.
-func orderBy(terms []ResolvedOrder) string {
-	parts := make([]string, len(terms))
-	for i, t := range terms {
+// orderBy renders the ORDER BY clause. The priority column orders by its
+// synced Jira rank (emitter.priorityRankExpr), not alphabetically, matching
+// real JQL semantics; the raw column stays as a tiebreaker so unranked values
+// (empty priorities table) degrade to the previous alphabetical order.
+func orderBy(e emitter, terms []ResolvedOrder) string {
+	parts := make([]string, 0, 2*len(terms))
+	for _, t := range terms {
+		if t.Column == "priority" {
+			dir := ""
+			if t.Desc {
+				dir = " DESC"
+			}
+			parts = append(parts, e.priorityRankExpr(t.Column)+dir, t.Column+dir)
+			continue
+		}
 		if t.Desc {
-			parts[i] = t.Column + " DESC"
+			parts = append(parts, t.Column+" DESC")
 		} else {
-			parts[i] = t.Column
+			parts = append(parts, t.Column)
 		}
 	}
 	return strings.Join(parts, ", ")
