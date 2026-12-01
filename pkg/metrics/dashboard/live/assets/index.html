@@ -443,7 +443,7 @@ function barOption(panel, rows) {
   const segs = [...new Set(rows.map(r => r.segment))];
   const hasSeg = state.segment && state.segment !== "none" && segs.length > 1 && segs.some(s => s !== "");
   const pts = rows.map(r => ({ x: r.slice, series: r.segment, y: Number(yVal(r, panel) || 0) }));
-  return catBarOption(pts, hasSeg);
+  return catBarOption(pts, hasSeg, state.slice === "priority");
 }
 
 function lineOption(panel, rows) {
@@ -451,19 +451,23 @@ function lineOption(panel, rows) {
   const segs = [...new Set(rows.map(r => r.segment))];
   const hasSeg = state.segment && state.segment !== "none" && segs.length > 1 && segs.some(s => s !== "");
   const pts = rows.map(r => ({ x: r.slice, series: r.segment, y: Number(yVal(r, panel)) }));
-  return catLineOption(pts, hasSeg, area);
+  return catLineOption(pts, hasSeg, area, state.slice === "priority");
 }
 function gradient(color) {
   return { color: new echarts.graphic.LinearGradient(0, 0, 0, 1, [{ offset: 0, color: color + "55" }, { offset: 1, color: color + "05" }]) };
 }
 
 // Generalized {x, series, y} option builders (shared by curated + SQL explore).
-function catBarOption(pts, hasSeg) {
+// keepRowOrder preserves first-seen (server row) order for the x categories —
+// used for the priority slice, where /q rows arrive in Jira rank order.
+function catBarOption(pts, hasSeg, keepRowOrder) {
   const pal = palette();
   const segs = [...new Set(pts.map(p => p.series))];
   const totals = {};
   pts.forEach(p => { totals[p.x] = (totals[p.x] || 0) + Number(p.y || 0); });
-  const cats = Object.keys(totals).sort((a, b) => totals[b] - totals[a]).slice(0, 40);
+  const cats = keepRowOrder
+    ? [...new Set(pts.map(p => p.x))].slice(0, 40)
+    : Object.keys(totals).sort((a, b) => totals[b] - totals[a]).slice(0, 40);
   let series;
   if (hasSeg) {
     series = segs.map((s, i) => ({
@@ -480,10 +484,10 @@ function catBarOption(pts, hasSeg) {
   return baseOption({ xAxis: catAxis(cats), yAxis: valAxis(), series, legend: hasSeg ? {} : undefined });
 }
 
-function catLineOption(pts, hasSeg, area) {
+function catLineOption(pts, hasSeg, area, keepRowOrder) {
   const pal = palette();
   const segs = [...new Set(pts.map(p => p.series))];
-  const cats = [...new Set(pts.map(p => p.x))].sort();
+  const cats = keepRowOrder ? [...new Set(pts.map(p => p.x))] : [...new Set(pts.map(p => p.x))].sort();
   let series;
   if (hasSeg) {
     series = segs.map((s, i) => ({
