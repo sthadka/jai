@@ -44,3 +44,10 @@ func (duckdbEmitter) textContains(col, pat string, negate bool) string {
 func (duckdbEmitter) arrayContains(col, val string) string {
 	return fmt.Sprintf("list_contains(CAST(%s AS JSON)::VARCHAR[], %s)", col, quote(val))
 }
+
+// priorityRankExpr orders the priority column by the synced Jira rank from the
+// attached jai.priorities table. TRY_CAST because sqlite_all_varchar scans the
+// rank column as VARCHAR; unranked values share the COALESCE fallback.
+func (duckdbEmitter) priorityRankExpr(col string) string {
+	return fmt.Sprintf("COALESCE(TRY_CAST((SELECT p.rank FROM jai.priorities p WHERE p.name = %s) AS BIGINT), 1000000)", col)
+}
