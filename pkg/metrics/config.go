@@ -484,8 +484,14 @@ func (p *Policy) computeFingerprint(cfg *config.MetricsConfig) string {
 			onMissing = "exclude"
 		}
 		fmt.Fprintf(h, "sla=%s/%s/%s;", strings.TrimSpace(s.SeverityField), strings.TrimSpace(s.ClockStart), onMissing)
-		for _, k := range sortedIntMapKeys(s.DeadlinesDays) {
-			fmt.Fprintf(h, "%s=%d,", strings.TrimSpace(k), s.DeadlinesDays[k])
+		deadlines := make(map[string]int, len(s.DeadlinesDays))
+		for k, v := range s.DeadlinesDays {
+			if tk := strings.TrimSpace(k); tk != "" {
+				deadlines[tk] = v
+			}
+		}
+		for _, k := range sortedIntMapKeys(deadlines) {
+			fmt.Fprintf(h, "%s=%d,", k, deadlines[k])
 		}
 		for _, b := range s.SeverityBands {
 			fmt.Fprintf(h, "%g:%s,", b.Ge, strings.TrimSpace(b.Label))
@@ -512,15 +518,6 @@ func writeMap(h interface{ Write([]byte) (int, error) }, prefix string, m map[st
 	fmt.Fprint(h, "};")
 }
 
-func writeMultiMap(h interface{ Write([]byte) (int, error) }, prefix string, m map[string][]string) {
-	fmt.Fprintf(h, "%s{", prefix)
-	for _, k := range sortedKeys(m) {
-		vals := append([]string(nil), m[k]...)
-		sort.Strings(vals)
-		fmt.Fprintf(h, "%s=%s,", k, strings.Join(vals, "|"))
-	}
-	fmt.Fprint(h, "};")
-}
 
 func writeList(h interface{ Write([]byte) (int, error) }, prefix string, l []string) {
 	vals := append([]string(nil), l...)
