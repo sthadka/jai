@@ -1,5 +1,27 @@
 # Changelog
 
+## [7.0.1](https://github.com/sthadka/jai/compare/v7.0.0...v7.0.1) (2026-12-08)
+
+
+### Bug Fixes
+
+* **cli:** guard nil Metrics config in dashboard capabilities ([b0dbe2c](https://github.com/sthadka/jai/commit/b0dbe2c13f87e134cc50049cb27acafec8eaca85))
+* **metrics:** avoid caller slice aliasing in normalizeScope, trim SLA keys before sort, drop unused writeMultiMap ([e35f4ff](https://github.com/sthadka/jai/commit/e35f4ff0129dd6f8f51962ef44df4b341122f3e3))
+* **metrics:** fall back delivered cohort to all-resolved when done_resolutions unconfigured ([df4ffc7](https://github.com/sthadka/jai/commit/df4ffc7ac166da1b7eea61811e5a79b420537860))
+* **metrics:** type empty DuckDB lists as VARCHAR[] and preserve CohortOptions API ([0a61060](https://github.com/sthadka/jai/commit/0a6106030a1ca03ec83c55b7096b3a91b42f9399))
+
+
+### Performance
+
+* **metrics:** add coalesced EnsureBuilt, stable fingerprint/watermark, multi-row fact_* INSERTs, and dead-gen pruning ([84550c0](https://github.com/sthadka/jai/commit/84550c0750385b393f838b65bff3ad457e56be46))
+* **store:** add migration v26, batched upserts, ON CONFLICT comments, and multi-row changelog inserts ([f672c94](https://github.com/sthadka/jai/commit/f672c94f26bd72c63bec8f73260972c264f9a47d))
+* **sync:** wire batched store upserts across sprints, comments, fields, projects, devinfo, and changelog ([dd09c46](https://github.com/sthadka/jai/commit/dd09c46562240740de2edf14e892dbbb61ee57fa))
+
+
+### Documentation
+
+* add SQLite batching and metrics perf optimization plan ([285423c](https://github.com/sthadka/jai/commit/285423c6d449ed41df8cd3fca5fff07222d4ebc4))
+
 ## [7.0.0](https://github.com/sthadka/jai/compare/v6.3.0...v7.0.0) (2026-11-24)
 
 
