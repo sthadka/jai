@@ -12,6 +12,9 @@ import (
 type SyncMsg struct {
 	Results []synce.Progress
 	Err     error
+	// Warn carries non-fatal degradations (e.g. priority sync failed) for
+	// display in the status bar.
+	Warn string
 }
 
 // SyncTickMsg triggers a sync check.
@@ -36,15 +39,21 @@ func doSync(engine *synce.Engine) tea.Cmd {
 			return SyncMsg{Err: err}
 		}
 
+		// Keep priority ranks fresh for JQL ORDER BY priority — non-fatal.
+		var warn string
+		if err := engine.SyncPriorities(ctx); err != nil {
+			warn = "priorities stale"
+		}
+
 		ch, err := engine.Sync(ctx, false, false, "")
 		if err != nil {
-			return SyncMsg{Err: err}
+			return SyncMsg{Err: err, Warn: warn}
 		}
 
 		var results []synce.Progress
 		for p := range ch {
 			results = append(results, p)
 		}
-		return SyncMsg{Results: results}
+		return SyncMsg{Results: results, Warn: warn}
 	}
 }

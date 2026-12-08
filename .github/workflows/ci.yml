@@ -25,6 +25,11 @@ jobs:
           tar -xf zig-linux-x86_64-0.12.0.tar.xz
           echo "$PWD/zig-linux-x86_64-0.12.0" >> $GITHUB_PATH
 
+      - name: Install duckdb (for live-dashboard DuckDB integration tests)
+        run: |
+          curl -sSL https://install.duckdb.org | sh
+          echo "$HOME/.duckdb/cli/latest" >> "$GITHUB_PATH"
+
       - name: Build
         run: make build
 

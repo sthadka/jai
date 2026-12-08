@@ -109,24 +109,28 @@ func TestTranslateOrderBy(t *testing.T) {
 }
 
 // ORDER BY priority must rank by Jira's configured priority order (the synced
-// priorities table), not alphabetically — matching real JQL semantics.
+// priorities table), not alphabetically — matching real JQL semantics:
+// DESC = highest rank (rank 0) first, ASC = lowest rank first, unranked last
+// in both directions. Bare ORDER BY priority uses jql's uniform ASC default.
 func TestTranslateOrderByPriorityRanks(t *testing.T) {
-	r := mustTranslate(t, `project = ROX ORDER BY priority`, translateOpts(SQLite))
+	r := mustTranslate(t, `project = ROX ORDER BY priority DESC`, translateOpts(SQLite))
 	wantFragments(t, r.SQL,
-		"ORDER BY COALESCE((SELECT p.rank FROM priorities p WHERE p.name = priority), 1000000), priority")
-	if strings.Contains(r.SQL, "priority DESC") {
-		t.Errorf("ASC should not reverse: %s", r.SQL)
-	}
+		"ORDER BY (SELECT MIN(p.rank) FROM priorities p WHERE p.name = priority) ASC NULLS LAST, priority DESC NULLS LAST")
 
-	r = mustTranslate(t, `project = ROX ORDER BY priority DESC`, translateOpts(SQLite))
-	wantFragments(t, r.SQL,
-		"ORDER BY COALESCE((SELECT p.rank FROM priorities p WHERE p.name = priority), 1000000) DESC, priority DESC")
+	for _, jql := range []string{`project = ROX ORDER BY priority`, `project = ROX ORDER BY priority ASC`} {
+		r = mustTranslate(t, jql, translateOpts(SQLite))
+		wantFragments(t, r.SQL,
+			"ORDER BY (SELECT MIN(p.rank) FROM priorities p WHERE p.name = priority) DESC NULLS LAST, priority ASC NULLS LAST")
+	}
 }
 
 func TestTranslateOrderByPriorityRanksDuckDB(t *testing.T) {
 	r := mustTranslate(t, `project = ROX ORDER BY priority DESC`, translateOpts(DuckDB))
 	wantFragments(t, r.SQL,
-		"ORDER BY COALESCE(TRY_CAST((SELECT p.rank FROM jai.priorities p WHERE p.name = priority) AS BIGINT), 1000000) DESC, priority DESC")
+		"ORDER BY (SELECT MIN(TRY_CAST(p.rank AS BIGINT)) FROM jai.priorities p WHERE p.name = priority) ASC NULLS LAST, priority DESC NULLS LAST")
+	r = mustTranslate(t, `project = ROX ORDER BY priority ASC`, translateOpts(DuckDB))
+	wantFragments(t, r.SQL,
+		"ORDER BY (SELECT MIN(TRY_CAST(p.rank AS BIGINT)) FROM jai.priorities p WHERE p.name = priority) DESC NULLS LAST, priority ASC NULLS LAST")
 }
 
 // Non-priority ORDER BY terms must stay plain columns.

@@ -108,6 +108,10 @@ func handleJaiSync(s *Server, ctx context.Context, req mcp.CallToolRequest) (*mc
 	if err := s.sync.DiscoverFields(ctx, overrides); err != nil {
 		return mcp.NewToolResultError(fmt.Sprintf("discovering fields: %v", err)), nil
 	}
+	// Keep priority ranks fresh for JQL ORDER BY priority — non-fatal, logged.
+	if err := s.sync.SyncPriorities(ctx); err != nil {
+		fmt.Fprintf(os.Stderr, "warning: priority sync failed: %v\n", err)
+	}
 
 	// Run sync
 	ch, err := s.sync.Sync(ctx, full, false, source)

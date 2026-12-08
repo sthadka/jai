@@ -48,7 +48,9 @@ func (sqliteEmitter) arrayContains(col, val string) string {
 }
 
 // priorityRankExpr orders the priority column by the synced Jira rank from the
-// local priorities table. Unranked values share the COALESCE fallback.
+// local priorities table. MIN() keeps the scalar subquery unconditionally
+// single-row even if duplicate priority names ever appear; values absent from
+// the table yield NULL, which the ORDER BY positions with NULLS LAST.
 func (sqliteEmitter) priorityRankExpr(col string) string {
-	return fmt.Sprintf("COALESCE((SELECT p.rank FROM priorities p WHERE p.name = %s), 1000000)", col)
+	return fmt.Sprintf("(SELECT MIN(p.rank) FROM priorities p WHERE p.name = %s)", col)
 }

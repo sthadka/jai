@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -38,12 +39,18 @@ CREATE TABLE jai.issues (
 INSERT INTO jai.issues VALUES
   ('ROX-1','ROX','Bug','High','Done','platform', TIMESTAMP '2024-01-01','Fix login','["a"]'),
   ('ROX-2','ROX','Task','Low','In Progress','data', TIMESTAMP '2024-02-01','Add report','["b"]'),
-  ('ROX-3','ROX','Bug','Blocker','Done','platform', TIMESTAMP '2024-03-01','Harden API','["c"]');
+  ('ROX-3','ROX','Bug','Blocker','Done','platform', TIMESTAMP '2024-03-01','Harden API','["c"]'),
+  ('ROX-4','ROX','Bug','Trivial','Done','platform', TIMESTAMP '2024-04-01','Unranked priority','["d"]'),
+  ('ROX-5','ROX','Task',NULL,'Done','data', TIMESTAMP '2024-05-01','Null priority','["e"]'),
+  ('ROX-6','ROX','Bug','','Done','platform', TIMESTAMP '2024-06-01','Empty priority','["f"]');
 CREATE TABLE jai.issue_blobs (issue_key VARCHAR, raw_json VARCHAR, comments_text VARCHAR);
 INSERT INTO jai.issue_blobs VALUES
   ('ROX-1','{"key":"ROX-1"}',NULL),
   ('ROX-2','{"key":"ROX-2"}',NULL),
-  ('ROX-3','{"key":"ROX-3"}',NULL);
+  ('ROX-3','{"key":"ROX-3"}',NULL),
+  ('ROX-4','{"key":"ROX-4"}',NULL),
+  ('ROX-5','{"key":"ROX-5"}',NULL),
+  ('ROX-6','{"key":"ROX-6"}',NULL);
 CREATE TABLE jai.field_map (jira_name VARCHAR, name VARCHAR, type VARCHAR, item_type VARCHAR, is_column BIGINT);
 INSERT INTO jai.field_map VALUES
   ('Key','key','text','',1),
@@ -55,14 +62,17 @@ INSERT INTO jai.field_map VALUES
   ('Created','created','datetime','',1),
   ('Summary','summary','text','',1),
   ('Labels','labels','array','label',1);
--- Rank order (Low < Blocker < High) deliberately disagrees with alphabetical
--- (Blocker < High < Low) and with created order, so the ORDER BY priority
--- tests prove ranking comes from the priorities table, not string sorting.
+-- Jira-faithful rank order (Blocker=0 highest, High=1, Low=2) deliberately
+-- disagrees with alphabetical (Blocker < High < Low) and with created order,
+-- so the ORDER BY priority tests prove ranking comes from the priorities
+-- table, not string sorting. ROX-4/5/6 carry priorities absent from the
+-- table (unranked), including a NULL and an empty value, which must sort
+-- last in both directions.
 CREATE TABLE jai.priorities (jira_id VARCHAR, name VARCHAR, rank BIGINT, status_color VARCHAR);
 INSERT INTO jai.priorities VALUES
-  ('2','Low',0,NULL),
-  ('3','Blocker',1,NULL),
-  ('1','High',2,NULL);
+  ('3','Blocker',0,NULL),
+  ('1','High',1,NULL),
+  ('2','Low',2,NULL);
 `
 	cmd := exec.Command(bin, ":memory:")
 	cmd.Stdin = strings.NewReader(script)
@@ -113,8 +123,10 @@ func postExploreJQL(t *testing.T, url, token, jql string) (int, map[string]any) 
 }
 
 // TestExploreJQLOrderByPriorityRanks proves JQL ORDER BY priority ranks by the
-// synced Jira priority order end-to-end over DuckDB: Low(rank 0) < Blocker(1) <
-// High(2), which is neither alphabetical nor created order, and DESC reverses it.
+// synced Jira priority order end-to-end over DuckDB: DESC = highest first
+// (Blocker rank 0 < High 1 < Low 2), ASC reverses it, unranked/empty/NULL
+// priorities sort last in both directions. Rank order is neither alphabetical
+// nor created order, so the tests prove ranking comes from the priorities table.
 func TestExploreJQLOrderByPriorityRanks(t *testing.T) {
 	if _, err := exec.LookPath("duckdb"); err != nil {
 		t.Skip("duckdb not on PATH; skipping live-engine integration test")
@@ -139,24 +151,16 @@ func TestExploreJQLOrderByPriorityRanks(t *testing.T) {
 		return keys
 	}
 
-	if got := keysFor(`project = ROX ORDER BY priority`); !equalStrings(got, []string{"ROX-2", "ROX-3", "ROX-1"}) {
-		t.Errorf("ORDER BY priority = %v, want [ROX-2 ROX-3 ROX-1] (rank order Low<Blocker<High)", got)
+	// DESC = Blocker(0) → High(1) → Low(2) → unranked last ('' Trivial, NULL).
+	if got := keysFor(`project = ROX ORDER BY priority DESC`); !slices.Equal(got, []string{"ROX-3", "ROX-1", "ROX-2", "ROX-4", "ROX-6", "ROX-5"}) {
+		t.Errorf("ORDER BY priority DESC = %v, want [ROX-3 ROX-1 ROX-2 ROX-4 ROX-6 ROX-5] (rank order, unranked last)", got)
 	}
-	if got := keysFor(`project = ROX ORDER BY priority DESC`); !equalStrings(got, []string{"ROX-1", "ROX-3", "ROX-2"}) {
-		t.Errorf("ORDER BY priority DESC = %v, want [ROX-1 ROX-3 ROX-2] (reversed rank order)", got)
-	}
-}
-
-func equalStrings(a, b []string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
+	// ASC = Low(2) → High(1) → Blocker(0) → unranked last ('' < Trivial < NULL).
+	for _, jql := range []string{`project = ROX ORDER BY priority`, `project = ROX ORDER BY priority ASC`} {
+		if got := keysFor(jql); !slices.Equal(got, []string{"ROX-2", "ROX-1", "ROX-3", "ROX-6", "ROX-4", "ROX-5"}) {
+			t.Errorf("%s = %v, want [ROX-2 ROX-1 ROX-3 ROX-6 ROX-4 ROX-5] (reverse rank order, unranked last)", jql, got)
 		}
 	}
-	return true
 }
 
 // TestExploreJQLHandler is the duckdb-gated end-to-end check: a simple JQL filter

@@ -283,3 +283,67 @@ func TestBuildIssuesRejectsUnknownMeasure(t *testing.T) {
 		t.Fatal("expected rejection for unknown measure in drill")
 	}
 }
+
+// TestBuildPrioritySliceOrdersByRank proves slice=priority emits an ORDER BY
+// on the MIN-guarded priorities rank subquery (ascending: Blocker rank 0
+// first) with NULLS LAST so unranked/empty priorities sort after all ranked
+// ones — never by count or alphabetically.
+func TestBuildPrioritySliceOrdersByRank(t *testing.T) {
+	w := newTestWhitelist()
+	sql, err := w.Build(QueryParams{Measure: "lead_time", Slice: "priority", Cohort: "delivered"})
+	if err != nil {
+		t.Fatalf("build: %v", err)
+	}
+	want := "(SELECT MIN(TRY_CAST(pr.rank AS BIGINT)) FROM jai.priorities pr WHERE pr.name = slice) ASC NULLS LAST"
+	if !strings.Contains(sql, want) {
+		t.Fatalf("priority slice ORDER BY missing MIN-guarded rank ascending NULLS LAST:\n%s", sql)
+	}
+}
+
+// TestBuildPrioritySegmentOrdersByRank mirrors the slice case for segment=priority.
+func TestBuildPrioritySegmentOrdersByRank(t *testing.T) {
+	w := newTestWhitelist()
+	sql, err := w.Build(QueryParams{Measure: "lead_time", Segment: "priority", Cohort: "delivered"})
+	if err != nil {
+		t.Fatalf("build: %v", err)
+	}
+	want := "(SELECT MIN(TRY_CAST(pr.rank AS BIGINT)) FROM jai.priorities pr WHERE pr.name = segment) ASC NULLS LAST"
+	if !strings.Contains(sql, want) {
+		t.Fatalf("priority segment ORDER BY missing MIN-guarded rank ascending NULLS LAST:\n%s", sql)
+	}
+}
+
+// TestBuildPrioritySliceAndSegmentOrdersByRank proves both dimensions get the
+// rank ordering and the trailing n DESC tiebreaker is kept.
+func TestBuildPrioritySliceAndSegmentOrdersByRank(t *testing.T) {
+	w := newTestWhitelist()
+	sql, err := w.Build(QueryParams{Measure: "lead_time", Slice: "priority", Segment: "priority", Cohort: "delivered"})
+	if err != nil {
+		t.Fatalf("build: %v", err)
+	}
+	orderBy := sql[strings.LastIndex(strings.ToUpper(sql), "ORDER BY"):]
+	wantSlice := "(SELECT MIN(TRY_CAST(pr.rank AS BIGINT)) FROM jai.priorities pr WHERE pr.name = slice) ASC NULLS LAST"
+	wantSeg := "(SELECT MIN(TRY_CAST(pr.rank AS BIGINT)) FROM jai.priorities pr WHERE pr.name = segment) ASC NULLS LAST"
+	if !strings.Contains(orderBy, wantSlice) || !strings.Contains(orderBy, wantSeg) {
+		t.Fatalf("ORDER BY missing rank ordering for slice and segment:\n%s", orderBy)
+	}
+	if !strings.Contains(orderBy, "n DESC") {
+		t.Fatalf("ORDER BY lost the n DESC tiebreaker:\n%s", orderBy)
+	}
+}
+
+// TestBuildNonPrioritySliceKeepsCountOrder proves non-priority dimensions are
+// untouched by the rank ordering (still n DESC, no priorities reference).
+func TestBuildNonPrioritySliceKeepsCountOrder(t *testing.T) {
+	w := newTestWhitelist()
+	sql, err := w.Build(QueryParams{Measure: "lead_time", Slice: "status", Cohort: "delivered"})
+	if err != nil {
+		t.Fatalf("build: %v", err)
+	}
+	if strings.Contains(sql, "jai.priorities") {
+		t.Fatalf("non-priority slice must not reference jai.priorities:\n%s", sql)
+	}
+	if !strings.Contains(sql, "ORDER BY n DESC") {
+		t.Fatalf("non-priority slice lost ORDER BY n DESC:\n%s", sql)
+	}
+}

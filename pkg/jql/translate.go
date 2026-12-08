@@ -229,20 +229,22 @@ func referencedColumns(rq *ResolvedQuery) []string {
 	return out
 }
 
-// orderBy renders the resolved ORDER BY terms. ASC (the default) is omitted.
 // orderBy renders the ORDER BY clause. The priority column orders by its
 // synced Jira rank (emitter.priorityRankExpr), not alphabetically, matching
-// real JQL semantics; the raw column stays as a tiebreaker so unranked values
-// (empty priorities table) degrade to the previous alphabetical order.
+// real JQL semantics: DESC = highest rank first, ASC = lowest rank first,
+// unranked (NULL) values last in both directions; the raw column stays as a
+// tiebreaker so unranked values degrade to a stable alphabetical order.
+// Bare ORDER BY priority uses jql's uniform ASC default.
 func orderBy(e emitter, terms []ResolvedOrder) string {
 	parts := make([]string, 0, 2*len(terms))
 	for _, t := range terms {
 		if t.Column == "priority" {
-			dir := ""
+			rank := e.priorityRankExpr(t.Column)
 			if t.Desc {
-				dir = " DESC"
+				parts = append(parts, rank+" ASC NULLS LAST", t.Column+" DESC NULLS LAST")
+			} else {
+				parts = append(parts, rank+" DESC NULLS LAST", t.Column+" ASC NULLS LAST")
 			}
-			parts = append(parts, e.priorityRankExpr(t.Column)+dir, t.Column+dir)
 			continue
 		}
 		if t.Desc {
