@@ -18,6 +18,7 @@ type DevLink struct {
 	Author   string
 	Created  string
 }
+
 // DevLinksBatchItem groups an issue key with its replacement dev links.
 type DevLinksBatchItem struct {
 	IssueKey string
@@ -66,6 +67,7 @@ func (db *DB) UpsertDevLinksBatch(ctx context.Context, items []DevLinksBatchItem
 	}
 	return nil
 }
+
 // UpsertDevLinksTx replaces all dev links for an issue within an existing transaction.
 func UpsertDevLinksTx(tx *sql.Tx, issueKey string, links []*DevLink) error {
 	if _, err := tx.Exec(`DELETE FROM dev_links WHERE issue_key = ?`, issueKey); err != nil {
