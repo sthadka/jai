@@ -732,6 +732,17 @@ var migrations = []migration{
 			return nil
 		},
 	},
+	{
+		version:     26,
+		description: "add covering order index on fact_issue_flow(generation, project, issue_key) and drop redundant idx_fif_gen_project",
+		up: func(tx *sql.Tx) error {
+			if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_fif_gen_project_issue_key ON fact_issue_flow(generation, project, issue_key)`); err != nil {
+				return err
+			}
+			_, err := tx.Exec(`DROP INDEX IF EXISTS idx_fif_gen_project`)
+			return err
+		},
+	},
 }
 
 // issuesKeyRenameTrigger cascades a key change (issue moved project, or project

@@ -182,3 +182,56 @@ func TestMigration24IndexesAndFTSTrigger(t *testing.T) {
 		t.Fatalf("stale FTS match count = (%d, %v), want 0", oldCount, err)
 	}
 }
+
+// TestMigration26FactIssueFlowIndex verifies migration 26 adds the covering
+// order index idx_fif_gen_project_issue_key on fact_issue_flow, drops the
+// redundant narrower idx_fif_gen_project, and eliminates TEMP B-TREE sorts for
+// ORDER BY project, issue_key queries.
+func TestMigration26FactIssueFlowIndex(t *testing.T) {
+	db := openTestDB(t)
+
+	var oldIdx int
+	if err := db.ReadDB().QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_fif_gen_project'`).Scan(&oldIdx); err != nil {
+		t.Fatal(err)
+	}
+	if oldIdx != 0 {
+		t.Fatalf("redundant idx_fif_gen_project still exists after migration 26")
+	}
+
+	var newIdx int
+	if err := db.ReadDB().QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_fif_gen_project_issue_key'`).Scan(&newIdx); err != nil {
+		t.Fatal(err)
+	}
+	if newIdx != 1 {
+		t.Fatalf("idx_fif_gen_project_issue_key missing after migration 26")
+	}
+
+	queries := []struct {
+		name  string
+		query string
+	}{
+		{
+			name:  "single project IN literal generation",
+			query: `SELECT issue_key, project FROM fact_issue_flow WHERE generation = 1 AND project IN ('ENG') ORDER BY project, issue_key`,
+		},
+		{
+			name:  "single project IN active generation subquery",
+			query: `SELECT issue_key, project FROM fact_issue_flow WHERE generation = (SELECT generation FROM metrics_active_generation WHERE id = 1) AND project IN ('ENG') ORDER BY project, issue_key`,
+		},
+		{
+			name:  "unscoped active generation",
+			query: `SELECT issue_key, project FROM fact_issue_flow WHERE generation = (SELECT generation FROM metrics_active_generation WHERE id = 1) ORDER BY project, issue_key`,
+		},
+	}
+	for _, tc := range queries {
+		t.Run(tc.name, func(t *testing.T) {
+			plan := explainQueryPlan(t, db, tc.query)
+			if !strings.Contains(plan, "idx_fif_gen_project_issue_key") {
+				t.Errorf("query %q did not use idx_fif_gen_project_issue_key; plan:\n%s", tc.query, plan)
+			}
+			if strings.Contains(plan, "TEMP B-TREE") {
+				t.Errorf("query %q unexpectedly used TEMP B-TREE; plan:\n%s", tc.query, plan)
+			}
+		})
+	}
+}

@@ -1,6 +1,20 @@
 package store
 
-import "time"
+import (
+	"context"
+	"fmt"
+	"time"
+)
+
+const upsertCommentSQL = `INSERT INTO comments (id, issue_key, author, author_email, body, created, updated)
+	VALUES (?, ?, ?, ?, ?, ?, ?)
+	ON CONFLICT(id) DO UPDATE SET
+		issue_key    = excluded.issue_key,
+		author       = excluded.author,
+		author_email = excluded.author_email,
+		body         = excluded.body,
+		created      = excluded.created,
+		updated      = excluded.updated`
 
 // Comment represents a row from the comments table.
 type Comment struct {
@@ -13,14 +27,50 @@ type Comment struct {
 	Updated     string
 }
 
-// UpsertComment inserts or replaces a comment row.
+// CommentBatchStore is an optional capability interface implemented by *DB for
+// single-transaction comment upserts without breaking v7 store.Store consumers.
+type CommentBatchStore interface {
+	UpsertCommentsBatch(ctx context.Context, comments []*Comment) error
+}
+
+var _ CommentBatchStore = (*DB)(nil)
+
+// UpsertComment inserts or updates a comment row in place, preserving rowid.
 func (db *DB) UpsertComment(c *Comment) error {
-	_, err := db.Exec(
-		`INSERT OR REPLACE INTO comments (id, issue_key, author, author_email, body, created, updated)
-		 VALUES (?, ?, ?, ?, ?, ?, ?)`,
-		c.ID, c.IssueKey, c.Author, c.AuthorEmail, c.Body, c.Created, c.Updated,
-	)
+	_, err := db.Exec(upsertCommentSQL, c.ID, c.IssueKey, c.Author, c.AuthorEmail, c.Body, c.Created, c.Updated)
 	return err
+}
+
+// UpsertCommentsBatch upserts all given comments in a single SQLite transaction
+// using ON CONFLICT(id) DO UPDATE to preserve rowid stability.
+func (db *DB) UpsertCommentsBatch(ctx context.Context, comments []*Comment) error {
+	if len(comments) == 0 {
+		return nil
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin comments batch tx: %w", err)
+	}
+	defer tx.Rollback()
+
+	stmt, err := tx.PrepareContext(ctx, upsertCommentSQL)
+	if err != nil {
+		return fmt.Errorf("prepare comments batch stmt: %w", err)
+	}
+	defer stmt.Close()
+
+	for _, c := range comments {
+		if c == nil {
+			continue
+		}
+		if _, err := stmt.ExecContext(ctx, c.ID, c.IssueKey, c.Author, c.AuthorEmail, c.Body, c.Created, c.Updated); err != nil {
+			return fmt.Errorf("upsert comment %s: %w", c.ID, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit comments batch tx: %w", err)
+	}
+	return nil
 }
 
 // GetComments returns all comments for an issue, ordered by created time.
