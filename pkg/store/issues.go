@@ -317,10 +317,7 @@ func (db *DB) UpsertIssueBundleTx(bundles []*IssueBundle) error {
 
 		if len(b.Comments) > 0 {
 			if commentStmt == nil {
-				commentStmt, err = tx.Prepare(
-					`INSERT OR REPLACE INTO comments (id, issue_key, author, author_email, body, created, updated)
-					 VALUES (?, ?, ?, ?, ?, ?, ?)`,
-				)
+				commentStmt, err = tx.Prepare(upsertCommentSQL)
 				if err != nil {
 					return fail(err)
 				}
@@ -366,9 +363,7 @@ func (db *DB) UpsertIssueBundleTx(bundles []*IssueBundle) error {
 			}
 			if len(b.Links) > 0 {
 				if insLinkStmt == nil {
-					insLinkStmt, err = tx.Prepare(
-						`INSERT OR REPLACE INTO issue_links (id, issue_key, link_type, direction, linked_key, linked_summary, linked_status, linked_project) VALUES (?,?,?,?,?,?,?,?)`,
-					)
+					insLinkStmt, err = tx.Prepare(upsertIssueLinkSQL)
 					if err != nil {
 						return fail(err)
 					}
@@ -944,6 +939,17 @@ func (db *DB) UpsertIssueLinks(issueKey string, links []IssueLink) error {
 	return tx.Commit()
 }
 
+const upsertIssueLinkSQL = `INSERT INTO issue_links (id, issue_key, link_type, direction, linked_key, linked_summary, linked_status, linked_project)
+	VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+	ON CONFLICT(id) DO UPDATE SET
+		issue_key      = excluded.issue_key,
+		link_type      = excluded.link_type,
+		direction      = excluded.direction,
+		linked_key     = excluded.linked_key,
+		linked_summary = excluded.linked_summary,
+		linked_status  = excluded.linked_status,
+		linked_project = excluded.linked_project`
+
 // UpsertIssueLinksTx replaces all link rows for an issue within an existing transaction.
 func UpsertIssueLinksTx(tx *sql.Tx, issueKey string, links []IssueLink) error {
 	if _, err := tx.Exec(`DELETE FROM issue_links WHERE issue_key = ?`, issueKey); err != nil {
@@ -952,7 +958,7 @@ func UpsertIssueLinksTx(tx *sql.Tx, issueKey string, links []IssueLink) error {
 	if len(links) == 0 {
 		return nil
 	}
-	stmt, err := tx.Prepare(`INSERT OR REPLACE INTO issue_links (id, issue_key, link_type, direction, linked_key, linked_summary, linked_status, linked_project) VALUES (?,?,?,?,?,?,?,?)`)
+	stmt, err := tx.Prepare(upsertIssueLinkSQL)
 	if err != nil {
 		return err
 	}

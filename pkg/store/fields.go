@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"regexp"
@@ -22,24 +23,66 @@ type FieldMapping struct {
 	Searchable   bool
 }
 
+const upsertFieldMappingSQL = `
+	INSERT INTO field_map (jira_id, jira_name, name, type, item_type, is_custom, is_column, user_override, searchable)
+	VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+	ON CONFLICT(jira_id) DO UPDATE SET
+		jira_name = excluded.jira_name,
+		name = CASE WHEN field_map.user_override THEN field_map.name ELSE excluded.name END,
+		type = excluded.type,
+		item_type = excluded.item_type,
+		is_custom = excluded.is_custom`
+
+// FieldMappingBatchStore is an optional capability interface implemented by *DB
+// for single-transaction field_map upserts without breaking v7 store.Store consumers.
+type FieldMappingBatchStore interface {
+	UpsertFieldMappingsBatch(ctx context.Context, mappings []*FieldMapping) error
+}
+
+var _ FieldMappingBatchStore = (*DB)(nil)
+
 // UpsertFieldMapping inserts or replaces a field mapping. is_column is
 // intentionally NOT updated on conflict: promotion state is owned solely by
 // PromoteField/MarkFieldAsColumn. DiscoverFields re-upserts every field with
 // IsColumn:false on each sync, so clobbering it here would un-mark promoted
 // columns and force ensurePromotedFields to re-backfill them every run.
 func (db *DB) UpsertFieldMapping(f *FieldMapping) error {
-	_, err := db.Exec(`
-		INSERT INTO field_map (jira_id, jira_name, name, type, item_type, is_custom, is_column, user_override, searchable)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(jira_id) DO UPDATE SET
-			jira_name = excluded.jira_name,
-			name = CASE WHEN field_map.user_override THEN field_map.name ELSE excluded.name END,
-			type = excluded.type,
-			item_type = excluded.item_type,
-			is_custom = excluded.is_custom`,
+	_, err := db.Exec(
+		upsertFieldMappingSQL,
 		f.JiraID, f.JiraName, f.Name, f.Type, f.ItemType, f.IsCustom, f.IsColumn, f.UserOverride, f.Searchable,
 	)
 	return err
+}
+
+// UpsertFieldMappingsBatch upserts all given field mappings in a single transaction.
+func (db *DB) UpsertFieldMappingsBatch(ctx context.Context, mappings []*FieldMapping) error {
+	if len(mappings) == 0 {
+		return nil
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin field_map batch tx: %w", err)
+	}
+	defer tx.Rollback()
+
+	stmt, err := tx.PrepareContext(ctx, upsertFieldMappingSQL)
+	if err != nil {
+		return fmt.Errorf("prepare field_map batch stmt: %w", err)
+	}
+	defer stmt.Close()
+
+	for _, f := range mappings {
+		if f == nil {
+			continue
+		}
+		if _, err := stmt.ExecContext(ctx, f.JiraID, f.JiraName, f.Name, f.Type, f.ItemType, f.IsCustom, f.IsColumn, f.UserOverride, f.Searchable); err != nil {
+			return fmt.Errorf("upsert field mapping %s: %w", f.JiraID, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit field_map batch tx: %w", err)
+	}
+	return nil
 }
 
 // MarkFieldAsColumn marks a field as having a column in the issues table.

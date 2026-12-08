@@ -1,6 +1,7 @@
 package store
 
 import (
+	"database/sql"
 	"fmt"
 	"strings"
 	"time"
@@ -32,7 +33,29 @@ func (db *DB) InsertChangelog(e *ChangelogEntry) error {
 	return err
 }
 
-// InsertChangelogBatch inserts multiple changelog entries in a single transaction.
+const changelogInsertPrefix = `INSERT OR IGNORE INTO changelog
+	(id, issue_key, author, field, field_type, from_value, from_string, to_value, to_string, changed_at)
+	VALUES `
+
+// changelogBatchRows caps multi-row INSERT statements at 90 rows (900 bind
+// parameters <= SQLite's 999-parameter floor).
+const changelogBatchRows = 90
+
+func buildChangelogMultiInsertSQL(rows int) string {
+	var b strings.Builder
+	b.Grow(len(changelogInsertPrefix) + rows*32)
+	b.WriteString(changelogInsertPrefix)
+	for i := range rows {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString("(?,?,?,?,?,?,?,?,?,?)")
+	}
+	return b.String()
+}
+
+// InsertChangelogBatch inserts multiple changelog entries in a single transaction
+// using multi-row INSERT OR IGNORE batches.
 func (db *DB) InsertChangelogBatch(entries []*ChangelogEntry) error {
 	if len(entries) == 0 {
 		return nil
@@ -43,19 +66,34 @@ func (db *DB) InsertChangelogBatch(entries []*ChangelogEntry) error {
 	}
 	defer tx.Rollback()
 
-	stmt, err := tx.Prepare(`
-		INSERT OR IGNORE INTO changelog
-			(id, issue_key, author, field, field_type, from_value, from_string, to_value, to_string, changed_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-	if err != nil {
-		return err
-	}
-	defer stmt.Close()
-
-	for _, e := range entries {
-		if _, err := stmt.Exec(e.ID, e.IssueKey, e.Author, e.Field, e.FieldType,
-			e.FromValue, e.FromString, e.ToValue, e.ToString, e.ChangedAt); err != nil {
+	var fullStmt *sql.Stmt
+	if len(entries) >= changelogBatchRows {
+		fullStmt, err = tx.Prepare(buildChangelogMultiInsertSQL(changelogBatchRows))
+		if err != nil {
 			return err
+		}
+		defer fullStmt.Close()
+	}
+
+	args := make([]any, 0, min(len(entries), changelogBatchRows)*10)
+	for i := 0; i < len(entries); i += changelogBatchRows {
+		end := min(i+changelogBatchRows, len(entries))
+		chunk := entries[i:end]
+		args = args[:0]
+		for _, e := range chunk {
+			args = append(args,
+				e.ID, e.IssueKey, e.Author, e.Field, e.FieldType,
+				e.FromValue, e.FromString, e.ToValue, e.ToString, e.ChangedAt,
+			)
+		}
+		if len(chunk) == changelogBatchRows {
+			if _, err := fullStmt.Exec(args...); err != nil {
+				return err
+			}
+		} else {
+			if _, err := tx.Exec(buildChangelogMultiInsertSQL(len(chunk)), args...); err != nil {
+				return err
+			}
 		}
 	}
 	return tx.Commit()
