@@ -55,6 +55,7 @@ func (db *DB) UpsertProjectsBatch(ctx context.Context, projects []Project) error
 	}
 	return nil
 }
+
 // GetProjectName returns the display name for a project key, or the key itself if not found.
 func (db *DB) GetProjectName(key string) string {
 	var name string
