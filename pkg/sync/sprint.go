@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/sthadka/jai/v7/pkg/config"
+	db "github.com/sthadka/jai/v7/pkg/store"
 )
 
 // SyncSprints fetches boards and sprints from the Jira Agile API and stores them in the DB.
@@ -38,17 +39,36 @@ func (e *Engine) syncProjectSprints(ctx context.Context, projectKey string) erro
 		return fmt.Errorf("fetching boards: %w", err)
 	}
 
+	boardRows := make([]db.Board, 0, len(boards))
 	for _, board := range boards {
-		// Upsert board metadata.
 		boardProjectKey := projectKey
 		if board.Location != nil && board.Location.ProjectKey != "" {
 			boardProjectKey = board.Location.ProjectKey
 		}
-		if err := e.db.UpsertBoard(board.ID, board.Name, board.Type, boardProjectKey); err != nil {
-			e.warnf("warning: storing board %d: %v\n", board.ID, err)
-			continue
+		boardRows = append(boardRows, db.Board{
+			ID:         board.ID,
+			Name:       board.Name,
+			Type:       board.Type,
+			ProjectKey: boardProjectKey,
+		})
+	}
+	if bs, ok := e.db.(db.BoardBatchStore); ok {
+		if err := bs.UpsertBoardsBatch(ctx, boardRows); err != nil {
+			for _, b := range boardRows {
+				if uerr := e.db.UpsertBoard(b.ID, b.Name, b.Type, b.ProjectKey); uerr != nil {
+					e.warnf("warning: storing board %d: %v\n", b.ID, uerr)
+				}
+			}
 		}
+	} else {
+		for _, b := range boardRows {
+			if err := e.db.UpsertBoard(b.ID, b.Name, b.Type, b.ProjectKey); err != nil {
+				e.warnf("warning: storing board %d: %v\n", b.ID, err)
+			}
+		}
+	}
 
+	for _, board := range boards {
 		// Only Scrum boards support Agile sprints (Kanban boards return HTTP 400).
 		if board.Type != "" && !strings.EqualFold(board.Type, "scrum") {
 			continue
@@ -60,13 +80,37 @@ func (e *Engine) syncProjectSprints(ctx context.Context, projectKey string) erro
 			e.warnf("warning: fetching sprints for board %d: %v\n", board.ID, err)
 			continue
 		}
-		for _, sprint := range sprints {
-			// Upsert sprint metadata.
-			if err := e.db.UpsertSprint(sprint.ID, board.ID, sprint.Name, sprint.State, sprint.StartDate, sprint.EndDate, sprint.CompleteDate, sprint.Goal); err != nil {
-				e.warnf("warning: storing sprint %d: %v\n", sprint.ID, err)
-				continue
-			}
 
+		sprintRows := make([]db.Sprint, 0, len(sprints))
+		for _, sprint := range sprints {
+			sprintRows = append(sprintRows, db.Sprint{
+				ID:           sprint.ID,
+				BoardID:      board.ID,
+				Name:         sprint.Name,
+				State:        sprint.State,
+				StartDate:    sprint.StartDate,
+				EndDate:      sprint.EndDate,
+				CompleteDate: sprint.CompleteDate,
+				Goal:         sprint.Goal,
+			})
+		}
+		if ss, ok := e.db.(db.SprintBatchStore); ok {
+			if err := ss.UpsertSprintsBatch(ctx, sprintRows); err != nil {
+				for _, s := range sprintRows {
+					if uerr := e.db.UpsertSprint(s.ID, s.BoardID, s.Name, s.State, s.StartDate, s.EndDate, s.CompleteDate, s.Goal); uerr != nil {
+						e.warnf("warning: storing sprint %d: %v\n", s.ID, uerr)
+					}
+				}
+			}
+		} else {
+			for _, s := range sprintRows {
+				if err := e.db.UpsertSprint(s.ID, s.BoardID, s.Name, s.State, s.StartDate, s.EndDate, s.CompleteDate, s.Goal); err != nil {
+					e.warnf("warning: storing sprint %d: %v\n", s.ID, err)
+				}
+			}
+		}
+
+		for _, sprint := range sprints {
 			// For active sprints, fetch issue membership and update issues table.
 			if sprint.State == "active" {
 				if err := e.syncSprintIssues(ctx, sprint.ID, sprint.Name); err != nil {
@@ -83,6 +127,12 @@ func (e *Engine) syncSprintIssues(ctx context.Context, sprintID int, sprintName 
 	keys, err := e.client.GetSprintIssues(ctx, sprintID)
 	if err != nil {
 		return fmt.Errorf("fetching sprint issues: %w", err)
+	}
+
+	if is, ok := e.db.(db.IssueSprintBatchStore); ok {
+		if err := is.UpdateIssuesSprintInfoBatch(ctx, sprintID, sprintName, keys); err == nil {
+			return nil
+		}
 	}
 
 	for _, key := range keys {

@@ -577,10 +577,23 @@ func (e *Engine) HydrateIssueDetails(ctx context.Context, keyOrID string) (*db.I
 	if err != nil {
 		return nil, err
 	}
-	if err := e.db.UpsertIssue(issue, extra); err != nil {
+	bundle := &db.IssueBundle{
+		Issue:       issue,
+		Extra:       extra,
+		Links:       ExtractIssueLinks(apiIssue.Key, rawBytes),
+		UpdateLinks: true,
+	}
+	if comments, err := ExtractComments(apiIssue.Key, rawBytes); err == nil && len(comments) > 0 {
+		bundle.Comments = comments
+		bundle.UpdateCommentsText = true
+	}
+	if attachments, err := ExtractAttachments(apiIssue.Key, rawBytes); err == nil && attachments != nil {
+		bundle.Attachments = attachments
+		bundle.UpdateAttachments = true
+	}
+	if err := e.db.UpsertIssueBundleTx([]*db.IssueBundle{bundle}); err != nil {
 		return nil, err
 	}
-	e.applyIssueSideEffects(apiIssue.Key, rawBytes)
 	if err := e.db.MarkIssueDetailsSynced([]string{apiIssue.Key}); err != nil {
 		return nil, err
 	}

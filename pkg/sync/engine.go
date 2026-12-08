@@ -217,9 +217,23 @@ func (e *Engine) SyncProjects(ctx context.Context) {
 			}
 			continue
 		}
+		projRows := make([]db.Project, 0, len(resp.Values))
 		for _, p := range resp.Values {
-			if uerr := e.db.UpsertProject(p.Key, p.Name); uerr != nil {
-				e.warnf("warning: storing project %s: %v\n", p.Key, uerr)
+			projRows = append(projRows, db.Project{Key: p.Key, Name: p.Name})
+		}
+		if ps, ok := e.db.(db.ProjectBatchStore); ok {
+			if uerr := ps.UpsertProjectsBatch(ctx, projRows); uerr != nil {
+				for _, p := range projRows {
+					if ferr := e.db.UpsertProject(p.Key, p.Name); ferr != nil {
+						e.warnf("warning: storing project %s: %v\n", p.Key, ferr)
+					}
+				}
+			}
+		} else {
+			for _, p := range projRows {
+				if uerr := e.db.UpsertProject(p.Key, p.Name); uerr != nil {
+					e.warnf("warning: storing project %s: %v\n", p.Key, uerr)
+				}
 			}
 		}
 	}
@@ -240,6 +254,7 @@ func (e *Engine) DiscoverFields(ctx context.Context, overrides map[string]string
 		takenNames[f.Name] = id
 	}
 
+	mappings := make([]*db.FieldMapping, 0, len(fields))
 	for _, f := range fields {
 		if f.Schema == nil {
 			continue
@@ -283,10 +298,18 @@ func (e *Engine) DiscoverFields(ctx context.Context, overrides map[string]string
 		if _, overridden := overrides[f.ID]; overridden {
 			mapping.UserOverride = true
 		}
+		mappings = append(mappings, mapping)
+	}
 
+	if fs, ok := e.db.(db.FieldMappingBatchStore); ok {
+		if err := fs.UpsertFieldMappingsBatch(ctx, mappings); err == nil {
+			return nil
+		}
+	}
+	for _, mapping := range mappings {
 		if err := e.db.UpsertFieldMapping(mapping); err != nil {
 			// Non-fatal: log and continue so one bad field doesn't abort discovery.
-			e.warnf("warning: skipping field %s (%s): %v\n", f.ID, name, err)
+			e.warnf("warning: skipping field %s (%s): %v\n", mapping.JiraID, mapping.Name, err)
 			continue
 		}
 	}
@@ -929,9 +952,7 @@ func (e *Engine) SyncChangelogsWithOptions(ctx context.Context, sourceFilter str
 			}
 
 			dbEntries := ExtractChangelog(key, resp)
-			for _, entry := range dbEntries {
-				_ = e.db.InsertChangelog(entry)
-			}
+			_ = e.db.InsertChangelogBatch(dbEntries)
 			_ = e.db.MarkChangelogFullSynced([]string{key})
 			synced++
 

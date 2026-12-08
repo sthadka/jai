@@ -51,7 +51,24 @@ func (e *Engine) SyncDevInfo(ctx context.Context, src config.SyncSource) {
 		}
 	}
 	rows.Close()
-	// Batch fetch dev info for issues.
+	// Batch fetch dev info for issues and flush in bounded transactions.
+	const flushBatchSize = 50
+	var pending []db.DevLinksBatchItem
+	flush := func() {
+		if len(pending) == 0 {
+			return
+		}
+		if ds, ok := e.db.(db.DevLinksBatchStore); ok {
+			if err := ds.UpsertDevLinksBatch(ctx, pending); err == nil {
+				pending = pending[:0]
+				return
+			}
+		}
+		for _, item := range pending {
+			_ = e.db.UpsertDevLinks(item.IssueKey, item.Links)
+		}
+		pending = pending[:0]
+	}
 	for _, issue := range issues {
 		devInfo, err := e.client.GetDevInfo(ctx, issue.id)
 		if err != nil {
@@ -61,9 +78,13 @@ func (e *Engine) SyncDevInfo(ctx context.Context, src config.SyncSource) {
 
 		links := extractDevLinks(issue.key, devInfo)
 		if len(links) > 0 {
-			_ = e.db.UpsertDevLinks(issue.key, links)
+			pending = append(pending, db.DevLinksBatchItem{IssueKey: issue.key, Links: links})
+			if len(pending) >= flushBatchSize {
+				flush()
+			}
 		}
 	}
+	flush()
 }
 
 // extractDevLinks converts dev info API response to db.DevLink structs.
