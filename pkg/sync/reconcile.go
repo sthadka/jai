@@ -371,7 +371,7 @@ func (e *Engine) refetchAndUpsert(ctx context.Context, keys []string, fieldMap m
 	// they run best-effort after the atomic issue-row commit.
 	upserted := make([]string, 0, len(kept))
 	for i, apiIssue := range kept {
-		e.applyIssueSideEffects(apiIssue.Key, raws[i])
+		e.applyIssueSideEffects(ctx, apiIssue.Key, raws[i])
 		upserted = append(upserted, apiIssue.Key)
 	}
 	e.syncChangelogsForKeys(ctx, upserted)
@@ -484,14 +484,20 @@ func patchRawFields(rawJSON string, updates map[string]json.RawMessage) (string,
 // from a re-fetched issue's raw JSON — comments, links, and attachments. These
 // are outside the rank-snapshot invariant, so they run best-effort after the
 // atomic issue-row commit; individual failures are ignored.
-func (e *Engine) applyIssueSideEffects(key string, rawBytes []byte) {
-	if comments, err := ExtractComments(key, rawBytes); err == nil {
-		for _, c := range comments {
-			_ = e.db.UpsertComment(c)
+func (e *Engine) applyIssueSideEffects(ctx context.Context, key string, rawBytes []byte) {
+	if comments, err := ExtractComments(key, rawBytes); err == nil && len(comments) > 0 {
+		if cs, ok := e.db.(db.CommentBatchStore); ok {
+			if err := cs.UpsertCommentsBatch(ctx, comments); err != nil {
+				for _, c := range comments {
+					_ = e.db.UpsertComment(c)
+				}
+			}
+		} else {
+			for _, c := range comments {
+				_ = e.db.UpsertComment(c)
+			}
 		}
-		if len(comments) > 0 {
-			_ = e.db.UpdateIssueCommentsText(key)
-		}
+		_ = e.db.UpdateIssueCommentsText(key)
 	}
 
 	links := ExtractIssueLinks(key, rawBytes)

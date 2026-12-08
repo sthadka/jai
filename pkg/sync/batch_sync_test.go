@@ -1,0 +1,286 @@
+package sync
+
+import (
+	"context"
+	"encoding/json"
+	"path/filepath"
+	"testing"
+
+	"github.com/sthadka/jai/v7/pkg/config"
+	"github.com/sthadka/jai/v7/pkg/jira"
+	db "github.com/sthadka/jai/v7/pkg/store"
+)
+
+// countingBatchStore wraps *db.DB and records batch vs single-row method calls
+// to prove pkg/sync uses the batched store paths.
+type countingBatchStore struct {
+	*db.DB
+	boardsBatchCalls       int
+	sprintsBatchCalls      int
+	sprintSingleCalls      int
+	issueSprintBatchCalls  int
+	issueSprintSingleCalls int
+	commentsBatchCalls     int
+	commentSingleCalls     int
+	fieldsBatchCalls       int
+	projectsBatchCalls     int
+	devLinksBatchCalls     int
+	bundleTxCalls          int
+}
+
+func (s *countingBatchStore) UpsertBoardsBatch(ctx context.Context, boards []db.Board) error {
+	s.boardsBatchCalls++
+	return s.DB.UpsertBoardsBatch(ctx, boards)
+}
+
+func (s *countingBatchStore) UpsertSprintsBatch(ctx context.Context, sprints []db.Sprint) error {
+	s.sprintsBatchCalls++
+	return s.DB.UpsertSprintsBatch(ctx, sprints)
+}
+
+func (s *countingBatchStore) UpsertSprint(id, boardID int, name, state, startDate, endDate, completeDate, goal string) error {
+	s.sprintSingleCalls++
+	return s.DB.UpsertSprint(id, boardID, name, state, startDate, endDate, completeDate, goal)
+}
+
+func (s *countingBatchStore) UpdateIssuesSprintInfoBatch(ctx context.Context, sprintID int, sprintName string, issueKeys []string) error {
+	s.issueSprintBatchCalls++
+	return s.DB.UpdateIssuesSprintInfoBatch(ctx, sprintID, sprintName, issueKeys)
+}
+
+func (s *countingBatchStore) UpdateIssueSprintInfo(issueKey string, sprintID int, sprintName string) error {
+	s.issueSprintSingleCalls++
+	return s.DB.UpdateIssueSprintInfo(issueKey, sprintID, sprintName)
+}
+
+func (s *countingBatchStore) UpsertCommentsBatch(ctx context.Context, comments []*db.Comment) error {
+	s.commentsBatchCalls++
+	return s.DB.UpsertCommentsBatch(ctx, comments)
+}
+
+func (s *countingBatchStore) UpsertComment(c *db.Comment) error {
+	s.commentSingleCalls++
+	return s.DB.UpsertComment(c)
+}
+
+func (s *countingBatchStore) UpsertFieldMappingsBatch(ctx context.Context, mappings []*db.FieldMapping) error {
+	s.fieldsBatchCalls++
+	return s.DB.UpsertFieldMappingsBatch(ctx, mappings)
+}
+
+func (s *countingBatchStore) UpsertProjectsBatch(ctx context.Context, projects []db.Project) error {
+	s.projectsBatchCalls++
+	return s.DB.UpsertProjectsBatch(ctx, projects)
+}
+
+func (s *countingBatchStore) UpsertDevLinksBatch(ctx context.Context, items []db.DevLinksBatchItem) error {
+	s.devLinksBatchCalls++
+	return s.DB.UpsertDevLinksBatch(ctx, items)
+}
+
+func (s *countingBatchStore) UpsertIssueBundleTx(bundles []*db.IssueBundle) error {
+	s.bundleTxCalls++
+	return s.DB.UpsertIssueBundleTx(bundles)
+}
+
+type batchMockClient struct {
+	jira.JiraClient
+	boards       []jira.Board
+	sprints      map[int][]jira.Sprint
+	sprintIssues map[int][]string
+	fields       []*jira.Field
+	projects     []jira.ProjectInfo
+	devInfo      map[string]*jira.DevInfoResponse
+	issues       map[string]*jira.Issue
+}
+
+func (m *batchMockClient) GetBoards(_ context.Context, _ string) ([]jira.Board, error) {
+	return m.boards, nil
+}
+
+func (m *batchMockClient) GetSprints(_ context.Context, boardID int) ([]jira.Sprint, error) {
+	return m.sprints[boardID], nil
+}
+
+func (m *batchMockClient) GetSprintIssues(_ context.Context, sprintID int) ([]string, error) {
+	return m.sprintIssues[sprintID], nil
+}
+
+func (m *batchMockClient) Fields(_ context.Context) ([]*jira.Field, error) {
+	return m.fields, nil
+}
+
+func (m *batchMockClient) SearchProjects(_ context.Context, _ jira.ProjectSearchOptions) (*jira.ProjectSearchResponse, error) {
+	return &jira.ProjectSearchResponse{Values: m.projects}, nil
+}
+
+func (m *batchMockClient) GetDevInfo(_ context.Context, issueID string) (*jira.DevInfoResponse, error) {
+	return m.devInfo[issueID], nil
+}
+
+func (m *batchMockClient) GetIssue(_ context.Context, keyOrID string) (*jira.Issue, error) {
+	return m.issues[keyOrID], nil
+}
+
+func openCountingStore(t *testing.T) *countingBatchStore {
+	t.Helper()
+	raw, err := db.Open(filepath.Join(t.TempDir(), "batch.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { raw.Close() })
+	return &countingBatchStore{DB: raw}
+}
+
+func TestSyncSprints_UsesBatchedPaths(t *testing.T) {
+	st := openCountingStore(t)
+	for _, k := range []string{"ENG-1", "ENG-2"} {
+		if err := st.UpsertIssue(&db.Issue{Key: k, Project: "ENG", Summary: k, RawJSON: "{}"}, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	client := &batchMockClient{
+		boards: []jira.Board{
+			{ID: 1, Name: "Scrum", Type: "scrum"},
+			{ID: 2, Name: "Kanban", Type: "kanban"},
+		},
+		sprints: map[int][]jira.Sprint{
+			1: {
+				{ID: 10, Name: "Sprint 1", State: "closed"},
+				{ID: 11, Name: "Sprint 2", State: "active"},
+			},
+		},
+		sprintIssues: map[int][]string{
+			11: {"ENG-1", "ENG-2"},
+		},
+	}
+
+	e := New(st, client, &config.Config{})
+	e.SyncSprints(context.Background(), config.SyncSource{Name: "eng", Projects: []string{"ENG"}})
+
+	if st.boardsBatchCalls != 1 {
+		t.Errorf("boardsBatchCalls = %d, want 1", st.boardsBatchCalls)
+	}
+	if st.sprintsBatchCalls != 1 || st.sprintSingleCalls != 0 {
+		t.Errorf("sprintsBatchCalls=%d sprintSingleCalls=%d, want (1, 0)", st.sprintsBatchCalls, st.sprintSingleCalls)
+	}
+	if st.issueSprintBatchCalls != 1 || st.issueSprintSingleCalls != 0 {
+		t.Errorf("issueSprintBatchCalls=%d issueSprintSingleCalls=%d, want (1, 0)", st.issueSprintBatchCalls, st.issueSprintSingleCalls)
+	}
+
+	var sid int
+	if err := st.ReadDB().QueryRow(`SELECT sprint_id FROM issues WHERE key = 'ENG-1'`).Scan(&sid); err != nil || sid != 11 {
+		t.Errorf("ENG-1 sprint_id = (%d, %v), want 11", sid, err)
+	}
+}
+
+func TestApplyIssueSideEffectsAndHydrate_BatchComments(t *testing.T) {
+	st := openCountingStore(t)
+	if err := st.UpsertIssue(&db.Issue{Key: "ENG-1", Project: "ENG", Summary: "s", RawJSON: "{}"}, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	raw := []byte(`{
+		"id": "1001",
+		"key": "ENG-1",
+		"fields": {
+			"summary": "s",
+			"project": {"key": "ENG"},
+			"comment": {
+				"comments": [
+					{"id": "c1", "author": {"displayName": "Alice"}, "body": "first comment", "created": "2026-01-01T00:00:00Z"},
+					{"id": "c2", "author": {"displayName": "Bob"}, "body": "second comment", "created": "2026-01-02T00:00:00Z"}
+				]
+			}
+		}
+	}`)
+
+	e := New(st, &batchMockClient{}, &config.Config{})
+	e.applyIssueSideEffects(context.Background(), "ENG-1", raw)
+
+	if st.commentsBatchCalls != 1 || st.commentSingleCalls != 0 {
+		t.Errorf("commentsBatchCalls=%d commentSingleCalls=%d, want (1, 0)", st.commentsBatchCalls, st.commentSingleCalls)
+	}
+	comments, err := st.GetComments("ENG-1")
+	if err != nil || len(comments) != 2 {
+		t.Fatalf("GetComments = (%d, %v), want 2", len(comments), err)
+	}
+
+	client := &batchMockClient{
+		issues: map[string]*jira.Issue{
+			"ENG-2": {
+				ID:  "1002",
+				Key: "ENG-2",
+				Fields: json.RawMessage(`{
+					"summary": "hydrated",
+					"project": {"key": "ENG"},
+					"comment": {
+						"comments": [
+							{"id": "c3", "author": {"displayName": "Carol"}, "body": "hydrated comment", "created": "2026-01-03T00:00:00Z"}
+						]
+					}
+				}`),
+			},
+		},
+	}
+	e2 := New(st, client, &config.Config{})
+	if _, err := e2.HydrateIssueDetails(context.Background(), "ENG-2"); err != nil {
+		t.Fatalf("HydrateIssueDetails: %v", err)
+	}
+	if st.bundleTxCalls != 1 {
+		t.Errorf("bundleTxCalls = %d, want 1", st.bundleTxCalls)
+	}
+	c2, err := st.GetComments("ENG-2")
+	if err != nil || len(c2) != 1 || c2[0].Body != "hydrated comment" {
+		t.Fatalf("hydrated comments = (%+v, %v)", c2, err)
+	}
+}
+
+func TestDiscoverFieldsProjectsAndDevInfo_UseBatchedPaths(t *testing.T) {
+	st := openCountingStore(t)
+	if err := st.UpsertIssue(&db.Issue{ID: "9001", Key: "ENG-1", Project: "ENG", Summary: "s", RawJSON: "{}"}, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	client := &batchMockClient{
+		fields: []*jira.Field{
+			{ID: "customfield_2001", Name: "Team Name", Custom: true, Schema: &jira.FieldSchema{Type: "string"}},
+			{ID: "customfield_2002", Name: "Risk Score", Custom: true, Schema: &jira.FieldSchema{Type: "number"}},
+		},
+		projects: []jira.ProjectInfo{
+			{Key: "ENG", Name: "Engineering"},
+		},
+		devInfo: map[string]*jira.DevInfoResponse{
+			"9001": {
+				Detail: []jira.DevInfoDetail{{
+					Repositories: []jira.DevRepository{{
+						Name: "jai",
+						PullRequests: []jira.DevPullRequest{{
+							URL: "https://example.com/pr/1", Title: "PR 1", Status: "OPEN",
+						}},
+					}},
+				}},
+			},
+		},
+	}
+
+	e := New(st, client, &config.Config{})
+	ctx := context.Background()
+
+	if err := e.DiscoverFields(ctx, nil); err != nil {
+		t.Fatalf("DiscoverFields: %v", err)
+	}
+	e.SyncProjects(ctx)
+	e.SyncDevInfo(ctx, config.SyncSource{Name: "eng", Projects: []string{"ENG"}})
+
+	if st.fieldsBatchCalls != 1 {
+		t.Errorf("fieldsBatchCalls = %d, want 1", st.fieldsBatchCalls)
+	}
+	if st.projectsBatchCalls != 1 {
+		t.Errorf("projectsBatchCalls = %d, want 1", st.projectsBatchCalls)
+	}
+	if st.devLinksBatchCalls != 1 {
+		t.Errorf("devLinksBatchCalls = %d, want 1", st.devLinksBatchCalls)
+	}
+}
