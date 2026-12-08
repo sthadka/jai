@@ -518,7 +518,6 @@ func writeMap(h interface{ Write([]byte) (int, error) }, prefix string, m map[st
 	fmt.Fprint(h, "};")
 }
 
-
 func writeList(h interface{ Write([]byte) (int, error) }, prefix string, l []string) {
 	vals := append([]string(nil), l...)
 	sort.Strings(vals)
