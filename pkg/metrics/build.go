@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/sthadka/jai/v7/pkg/clock"
@@ -58,6 +60,9 @@ type BuildResult struct {
 	Fingerprint     string
 	BuiltAt         time.Time
 	SourceWatermark *time.Time
+	// Reused is true when EnsureBuilt returned an existing active generation
+	// without running a new build.
+	Reused bool
 }
 
 // issueSource is one issue's replay input plus the snapshot fields the flow rollup needs
@@ -110,10 +115,150 @@ type stagedFacts struct {
 	flows       []FlowRow
 }
 
+type ensureBuiltKey struct {
+	lockPath    string
+	fingerprint string
+	scope       string
+}
+
+type ensureBuiltCall struct {
+	done chan struct{}
+	res  *BuildResult
+	err  error
+}
+
+var (
+	ensureBuiltMu       sync.Mutex
+	ensureBuiltInFlight = map[ensureBuiltKey]*ensureBuiltCall{}
+)
+
+func normalizeScope(projects []string) []string {
+	if len(projects) == 0 {
+		return nil
+	}
+	out := dedupStrings(projects)
+	for i := range out {
+		out[i] = strings.TrimSpace(out[i])
+	}
+	out = dedupStrings(out)
+	var filtered []string
+	for _, p := range out {
+		if p != "" {
+			filtered = append(filtered, p)
+		}
+	}
+	sort.Strings(filtered)
+	return filtered
+}
+
+func scopeEqual(a, b []string) bool {
+	na := normalizeScope(a)
+	nb := normalizeScope(b)
+	if len(na) != len(nb) {
+		return false
+	}
+	for i := range na {
+		if na[i] != nb[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func buildResultFromMeta(meta *GenerationMeta) *BuildResult {
+	return &BuildResult{
+		Generation:      meta.Generation,
+		IssueCount:      meta.IssueCount,
+		Fingerprint:     meta.Fingerprint,
+		BuiltAt:         meta.BuiltAt,
+		SourceWatermark: meta.SourceWatermark,
+		Reused:          true,
+	}
+}
+
+func maxTimePtr(a, b *time.Time) *time.Time {
+	switch {
+	case a == nil:
+		return b
+	case b == nil:
+		return a
+	case b.After(*a):
+		return b
+	default:
+		return a
+	}
+}
+
+// EnsureBuilt returns the active generation if it already matches the builder's
+// policy fingerprint and normalized project scope, otherwise builds and publishes
+// a new generation. Concurrent in-process callers coalesce via singleflight, and
+// cross-process callers re-check the active generation after acquiring the
+// advisory lock so back-to-back duplicate full rebuilds never occur.
+func (b *Builder) EnsureBuilt(asOf time.Time, projects []string) (*BuildResult, error) {
+	normProjects := normalizeScope(projects)
+	fp := b.pol.Fingerprint()
+
+	// Fast path: lock-free check on ReadDB.
+	if active, err := b.store.ActiveGeneration(); err == nil && active != nil &&
+		active.Fingerprint == fp && scopeEqual(active.Scope, normProjects) {
+		return buildResultFromMeta(active), nil
+	}
+
+	key := ensureBuiltKey{
+		lockPath:    LockPath(b.store.dbPath),
+		fingerprint: fp,
+		scope:       strings.Join(normProjects, ","),
+	}
+
+	ensureBuiltMu.Lock()
+	if call, ok := ensureBuiltInFlight[key]; ok {
+		ensureBuiltMu.Unlock()
+		<-call.done
+		if call.err != nil {
+			return nil, call.err
+		}
+		cp := *call.res
+		cp.Reused = true
+		return &cp, nil
+	}
+	call := &ensureBuiltCall{done: make(chan struct{})}
+	ensureBuiltInFlight[key] = call
+	ensureBuiltMu.Unlock()
+
+	defer func() {
+		ensureBuiltMu.Lock()
+		delete(ensureBuiltInFlight, key)
+		ensureBuiltMu.Unlock()
+		close(call.done)
+	}()
+
+	lock, err := AcquireLock(b.store.dbPath)
+	if err != nil {
+		call.err = fmt.Errorf("acquire metrics lock: %w", err)
+		return nil, call.err
+	}
+	defer lock.Release()
+
+	// Double-check under the cross-process lock in case another process/caller
+	// published a matching generation while we waited.
+	active, err := b.store.ActiveGeneration()
+	if err != nil {
+		call.err = err
+		return nil, err
+	}
+	if active != nil && active.Fingerprint == fp && scopeEqual(active.Scope, normProjects) {
+		call.res = buildResultFromMeta(active)
+		return call.res, nil
+	}
+
+	call.res, call.err = b.buildLocked(asOf, normProjects)
+	return call.res, call.err
+}
+
 // BuildAll performs a full restatement: it reads every in-scope issue's history
 // on ReadDB, replays intervals in Go before acquiring the writer lock, stages
 // the new generation in short batched transactions, flips the active-generation
-// pointer atomically, and cleans up obsolete generations in a post-commit tx.
+// pointer atomically, and prunes obsolete generations post-commit.
 func (b *Builder) BuildAll(asOf time.Time, projects []string) (*BuildResult, error) {
 	lock, err := AcquireLock(b.store.dbPath)
 	if err != nil {
@@ -121,6 +266,10 @@ func (b *Builder) BuildAll(asOf time.Time, projects []string) (*BuildResult, err
 	}
 	defer lock.Release()
 
+	return b.buildLocked(asOf, normalizeScope(projects))
+}
+
+func (b *Builder) buildLocked(asOf time.Time, projects []string) (*BuildResult, error) {
 	sources, watermark, err := b.loadSources(projects, nil)
 	if err != nil {
 		return nil, err
@@ -193,17 +342,9 @@ func (b *Builder) BuildAll(asOf time.Time, projects []string) (*BuildResult, err
 		return nil, fmt.Errorf("commit generation activation: %w", err)
 	}
 
-	// Step 4: drop obsolete generations in a separate post-commit transaction.
-	if cleanTx, cerr := b.store.db.Begin(); cerr == nil {
-		_, e1 := cleanTx.Exec(`DELETE FROM fact_field_interval WHERE generation != ?`, gen)
-		_, e2 := cleanTx.Exec(`DELETE FROM fact_issue_flow WHERE generation != ?`, gen)
-		_, e3 := cleanTx.Exec(`DELETE FROM fact_issue_membership WHERE generation != ?`, gen)
-		_, e4 := cleanTx.Exec(`DELETE FROM metrics_generation WHERE generation != ?`, gen)
-		if e1 == nil && e2 == nil && e3 == nil && e4 == nil {
-			_ = cleanTx.Commit()
-		} else {
-			_ = cleanTx.Rollback()
-		}
+	// Step 4: deterministically prune all obsolete and orphaned generations.
+	if err := b.pruneObsoleteGenerations(gen); err != nil {
+		return nil, fmt.Errorf("prune obsolete generations: %w", err)
 	}
 
 	return &BuildResult{
@@ -214,6 +355,68 @@ func (b *Builder) BuildAll(asOf time.Time, projects []string) (*BuildResult, err
 		BuiltAt:         builtAt,
 		SourceWatermark: watermark,
 	}, nil
+}
+
+// pruneObsoleteGenerations removes all inactive generations (including any
+// orphaned staged rows from interrupted builds) one generation per transaction
+// using PK-prefix WHERE generation = ? deletes.
+func (b *Builder) pruneObsoleteGenerations(activeGen int64) error {
+	obsolete := map[int64]struct{}{}
+	for _, q := range []string{
+		`SELECT generation FROM metrics_generation WHERE generation != ?`,
+		`SELECT DISTINCT generation FROM fact_issue_flow WHERE generation != ?`,
+		`SELECT DISTINCT generation FROM fact_field_interval WHERE generation != ?`,
+		`SELECT DISTINCT generation FROM fact_issue_membership WHERE generation != ?`,
+	} {
+		rows, err := b.store.db.ReadDB().Query(q, activeGen)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var g int64
+			if err := rows.Scan(&g); err != nil {
+				rows.Close()
+				return err
+			}
+			obsolete[g] = struct{}{}
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return err
+		}
+		rows.Close()
+	}
+	if len(obsolete) == 0 {
+		return nil
+	}
+
+	gens := make([]int64, 0, len(obsolete))
+	for g := range obsolete {
+		gens = append(gens, g)
+	}
+	sort.Slice(gens, func(i, j int) bool { return gens[i] < gens[j] })
+
+	for _, g := range gens {
+		cleanTx, err := b.store.db.Begin()
+		if err != nil {
+			return err
+		}
+		for _, del := range []string{
+			`DELETE FROM fact_field_interval WHERE generation = ?`,
+			`DELETE FROM fact_issue_flow WHERE generation = ?`,
+			`DELETE FROM fact_issue_membership WHERE generation = ?`,
+			`DELETE FROM metrics_generation WHERE generation = ?`,
+		} {
+			if _, err := cleanTx.Exec(del, g); err != nil {
+				_ = cleanTx.Rollback()
+				return err
+			}
+		}
+		if err := cleanTx.Commit(); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Incremental replaces the facts for the given issue keys within the active generation,
@@ -282,9 +485,10 @@ func (b *Builder) Incremental(asOf time.Time, keys []string) (*BuildResult, erro
 	if err := tx.QueryRow(`SELECT COUNT(*) FROM fact_issue_flow WHERE generation = ?`, gen).Scan(&count); err != nil {
 		return nil, err
 	}
+	effectiveWM := maxTimePtr(active.SourceWatermark, watermark)
 	if _, err := tx.Exec(
-		`UPDATE metrics_generation SET issue_count = ?, source_watermark = COALESCE(?, source_watermark) WHERE generation = ?`,
-		count, dbTimePtr(watermark), gen,
+		`UPDATE metrics_generation SET issue_count = ?, source_watermark = ? WHERE generation = ?`,
+		count, dbTimePtr(effectiveWM), gen,
 	); err != nil {
 		return nil, err
 	}
@@ -298,7 +502,7 @@ func (b *Builder) Incremental(asOf time.Time, keys []string) (*BuildResult, erro
 		IntervalCount:   intervalCount,
 		Fingerprint:     active.Fingerprint,
 		BuiltAt:         active.BuiltAt,
-		SourceWatermark: watermark,
+		SourceWatermark: effectiveWM,
 	}, nil
 }
 
@@ -387,67 +591,140 @@ func (b *Builder) replaySources(sources []issueSource, asOf time.Time) (*stagedF
 }
 
 const (
-	insertIntervalSQL = `INSERT INTO fact_field_interval
+	insertIntervalPrefix = `INSERT INTO fact_field_interval
 		(generation, issue_key, project, field, seq, value_id, value, stage, provenance, entered_at, exited_at, is_open)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-	insertFlowSQL = `INSERT INTO fact_issue_flow
+		VALUES `
+	insertFlowPrefix = `INSERT INTO fact_issue_flow
 		(generation, issue_key, project, type, created, first_active_at, resolved, resolution,
 		 lead_seconds, cycle_seconds, reopen_count, current_stage, has_active, has_unknown,
 		 flow_occupancy, estimate)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-	insertMembershipSQL = `INSERT INTO fact_issue_membership
+		VALUES `
+	insertMembershipPrefix = `INSERT INTO fact_issue_membership
 		(generation, issue_key, project, dimension, seq, member_id, member_name, entered_at, exited_at, is_open)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+		VALUES `
+
+	// Multi-row INSERT batch sizes sized safely below SQLite's 999-parameter floor:
+	// 80*12=960, 90*10=900, 60*16=960.
+	intervalInsertBatchRows   = 80
+	membershipInsertBatchRows = 90
+	flowInsertBatchRows       = 60
 )
+
+func buildMultiInsertSQL(prefix, rowTuple string, rows int) string {
+	var b strings.Builder
+	b.Grow(len(prefix) + rows*(len(rowTuple)+1))
+	b.WriteString(prefix)
+	for i := range rows {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(rowTuple)
+	}
+	return b.String()
+}
 
 func writeStagedInTx(tx *sql.Tx, gen int64, staged *stagedFacts) error {
 	if len(staged.intervals) > 0 {
-		stmt, err := tx.Prepare(insertIntervalSQL)
-		if err != nil {
-			return err
-		}
-		defer stmt.Close()
-		for _, iv := range staged.intervals {
-			if _, err := stmt.Exec(
-				gen, iv.issueKey, iv.project, iv.field, iv.seq,
-				nullStr(iv.valueID), nullStr(iv.value), iv.stage, nullStr(iv.provenance),
-				dbTime(iv.enteredAt), dbTimePtr(iv.exitedAt), iv.open,
-			); err != nil {
+		const tuple = "(?,?,?,?,?,?,?,?,?,?,?,?)"
+		var fullStmt *sql.Stmt
+		var err error
+		if len(staged.intervals) >= intervalInsertBatchRows {
+			fullStmt, err = tx.Prepare(buildMultiInsertSQL(insertIntervalPrefix, tuple, intervalInsertBatchRows))
+			if err != nil {
 				return err
+			}
+			defer fullStmt.Close()
+		}
+		args := make([]any, 0, min(len(staged.intervals), intervalInsertBatchRows)*12)
+		for i := 0; i < len(staged.intervals); i += intervalInsertBatchRows {
+			end := min(i+intervalInsertBatchRows, len(staged.intervals))
+			chunk := staged.intervals[i:end]
+			args = args[:0]
+			for _, iv := range chunk {
+				args = append(args,
+					gen, iv.issueKey, iv.project, iv.field, iv.seq,
+					nullStr(iv.valueID), nullStr(iv.value), iv.stage, nullStr(iv.provenance),
+					dbTime(iv.enteredAt), dbTimePtr(iv.exitedAt), iv.open,
+				)
+			}
+			if len(chunk) == intervalInsertBatchRows {
+				if _, err := fullStmt.Exec(args...); err != nil {
+					return err
+				}
+			} else {
+				if _, err := tx.Exec(buildMultiInsertSQL(insertIntervalPrefix, tuple, len(chunk)), args...); err != nil {
+					return err
+				}
 			}
 		}
 	}
 	if len(staged.memberships) > 0 {
-		stmt, err := tx.Prepare(insertMembershipSQL)
-		if err != nil {
-			return err
-		}
-		defer stmt.Close()
-		for _, m := range staged.memberships {
-			if _, err := stmt.Exec(
-				gen, m.issueKey, m.project, m.dimension, m.seq,
-				nullStr(m.memberID), nullStr(m.memberName),
-				dbTime(m.enteredAt), dbTimePtr(m.exitedAt), m.open,
-			); err != nil {
+		const tuple = "(?,?,?,?,?,?,?,?,?,?)"
+		var fullStmt *sql.Stmt
+		var err error
+		if len(staged.memberships) >= membershipInsertBatchRows {
+			fullStmt, err = tx.Prepare(buildMultiInsertSQL(insertMembershipPrefix, tuple, membershipInsertBatchRows))
+			if err != nil {
 				return err
+			}
+			defer fullStmt.Close()
+		}
+		args := make([]any, 0, min(len(staged.memberships), membershipInsertBatchRows)*10)
+		for i := 0; i < len(staged.memberships); i += membershipInsertBatchRows {
+			end := min(i+membershipInsertBatchRows, len(staged.memberships))
+			chunk := staged.memberships[i:end]
+			args = args[:0]
+			for _, m := range chunk {
+				args = append(args,
+					gen, m.issueKey, m.project, m.dimension, m.seq,
+					nullStr(m.memberID), nullStr(m.memberName),
+					dbTime(m.enteredAt), dbTimePtr(m.exitedAt), m.open,
+				)
+			}
+			if len(chunk) == membershipInsertBatchRows {
+				if _, err := fullStmt.Exec(args...); err != nil {
+					return err
+				}
+			} else {
+				if _, err := tx.Exec(buildMultiInsertSQL(insertMembershipPrefix, tuple, len(chunk)), args...); err != nil {
+					return err
+				}
 			}
 		}
 	}
 	if len(staged.flows) > 0 {
-		stmt, err := tx.Prepare(insertFlowSQL)
-		if err != nil {
-			return err
-		}
-		defer stmt.Close()
-		for _, flow := range staged.flows {
-			if _, err := stmt.Exec(
-				gen, flow.IssueKey, flow.Project, nullStr(flow.Type),
-				dbTimePtr(flow.Created), dbTimePtr(flow.FirstActiveAt), dbTimePtr(flow.Resolved), nullStr(flow.Resolution),
-				nullInt64(flow.LeadSeconds), nullInt64(flow.CycleSeconds), flow.ReopenCount,
-				nullStr(flow.CurrentStage), flow.HasActive, flow.HasUnknown,
-				nullFloat64(flow.FlowOccupancy), nullFloat64(flow.Estimate),
-			); err != nil {
+		const tuple = "(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+		var fullStmt *sql.Stmt
+		var err error
+		if len(staged.flows) >= flowInsertBatchRows {
+			fullStmt, err = tx.Prepare(buildMultiInsertSQL(insertFlowPrefix, tuple, flowInsertBatchRows))
+			if err != nil {
 				return err
+			}
+			defer fullStmt.Close()
+		}
+		args := make([]any, 0, min(len(staged.flows), flowInsertBatchRows)*16)
+		for i := 0; i < len(staged.flows); i += flowInsertBatchRows {
+			end := min(i+flowInsertBatchRows, len(staged.flows))
+			chunk := staged.flows[i:end]
+			args = args[:0]
+			for _, flow := range chunk {
+				args = append(args,
+					gen, flow.IssueKey, flow.Project, nullStr(flow.Type),
+					dbTimePtr(flow.Created), dbTimePtr(flow.FirstActiveAt), dbTimePtr(flow.Resolved), nullStr(flow.Resolution),
+					nullInt64(flow.LeadSeconds), nullInt64(flow.CycleSeconds), flow.ReopenCount,
+					nullStr(flow.CurrentStage), flow.HasActive, flow.HasUnknown,
+					nullFloat64(flow.FlowOccupancy), nullFloat64(flow.Estimate),
+				)
+			}
+			if len(chunk) == flowInsertBatchRows {
+				if _, err := fullStmt.Exec(args...); err != nil {
+					return err
+				}
+			} else {
+				if _, err := tx.Exec(buildMultiInsertSQL(insertFlowPrefix, tuple, len(chunk)), args...); err != nil {
+					return err
+				}
 			}
 		}
 	}

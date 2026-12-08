@@ -289,3 +289,19 @@ func TestCompile_NilConfigUsableDefault(t *testing.T) {
 		t.Errorf("no category -> unknown: %+v", m)
 	}
 }
+
+func TestFingerprint_NilAndEmptyEquivalent(t *testing.T) {
+	nilFP := CompilePolicy(nil).Fingerprint()
+	emptyFP := CompilePolicy(&config.MetricsConfig{}).Fingerprint()
+	if nilFP != emptyFP {
+		t.Errorf("CompilePolicy(nil).Fingerprint() = %s != CompilePolicy(&MetricsConfig{}).Fingerprint() = %s", nilFP, emptyFP)
+	}
+
+	explicitDefault := CompilePolicy(&config.MetricsConfig{
+		WIPStages:        []string{" active ", "active"},
+		MembershipFields: []string{"Sprint", "components", "labels"},
+	}).Fingerprint()
+	if nilFP != explicitDefault {
+		t.Errorf("explicit default fingerprint %s != nil fingerprint %s", explicitDefault, nilFP)
+	}
+}

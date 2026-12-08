@@ -110,7 +110,7 @@ func CompilePolicy(cfg *config.MetricsConfig) *Policy {
 	if cfg == nil {
 		p.wipStages[StageActive] = true
 		p.membershipFields = defaultMembershipFields()
-		p.fingerprint = fingerprint(cfg, p.membershipDimensions())
+		p.fingerprint = p.computeFingerprint(nil)
 		return p
 	}
 
@@ -124,7 +124,7 @@ func CompilePolicy(cfg *config.MetricsConfig) *Policy {
 	p.trackedFields = dedupeStrings(cfg.TrackedFields)
 	p.blockerLinkTypes = dedupeStrings(cfg.BlockerLinkTypes)
 	p.compileMembershipFields(cfg)
-	p.fingerprint = fingerprint(cfg, p.membershipDimensions())
+	p.fingerprint = p.computeFingerprint(cfg)
 	return p
 }
 
@@ -464,36 +464,46 @@ func (p *Policy) Err() error {
 	return fmt.Errorf("%s", b.String())
 }
 
-func fingerprint(cfg *config.MetricsConfig, membershipDims []string) string {
+func (p *Policy) computeFingerprint(cfg *config.MetricsConfig) string {
 	h := sha256.New()
-	writeList(h, "membership_dimensions", membershipDims)
-	if cfg == nil {
-		fmt.Fprint(h, "nil")
-		return hex.EncodeToString(h.Sum(nil))[:16]
+	writeList(h, "membership_dimensions", p.membershipDimensions())
+	writeMap(h, "status_stage_ids", p.statusStageIDs)
+	writeMap(h, "status_stage_names", p.statusStageNames)
+	writeBoolMapKeys(h, "wip_stages", p.wipStages)
+	writeBoolMapKeys(h, "done_resolutions", p.doneResolutions)
+	writeMap(h, "type_classes", p.typeClasses)
+	if p.ratio != nil {
+		fmt.Fprintf(h, "ratio=%s/%s/%s;", p.ratio.Numerator, p.ratio.Denominator, p.ratio.Cohort)
 	}
-	writeMap(h, "status_stage_ids", cfg.StatusStageIDs)
-	writeMultiMap(h, "status_stages", cfg.StatusStages)
-	writeList(h, "wip_stages", cfg.WIPStages)
-	writeList(h, "done_resolutions", cfg.DoneResolutions)
-	writeMultiMap(h, "type_classes", cfg.TypeClasses)
-	if cfg.Ratio != nil {
-		fmt.Fprintf(h, "ratio=%s/%s/%s;", cfg.Ratio.Numerator, cfg.Ratio.Denominator, cfg.Ratio.Cohort)
-	}
-	writeList(h, "tracked_fields", cfg.TrackedFields)
-	writeList(h, "blocker_link_types", cfg.BlockerLinkTypes)
-	if cfg.SLA != nil && cfg.SLA.Security != nil {
+	writeList(h, "tracked_fields", p.trackedFields)
+	writeList(h, "blocker_link_types", p.blockerLinkTypes)
+	if cfg != nil && cfg.SLA != nil && cfg.SLA.Security != nil {
 		s := cfg.SLA.Security
-		fmt.Fprintf(h, "sla=%s/%s/%s;", s.SeverityField, s.ClockStart, s.OnMissingSeverity)
+		onMissing := strings.TrimSpace(s.OnMissingSeverity)
+		if onMissing == "" {
+			onMissing = "exclude"
+		}
+		fmt.Fprintf(h, "sla=%s/%s/%s;", strings.TrimSpace(s.SeverityField), strings.TrimSpace(s.ClockStart), onMissing)
 		for _, k := range sortedIntMapKeys(s.DeadlinesDays) {
-			fmt.Fprintf(h, "%s=%d,", k, s.DeadlinesDays[k])
+			fmt.Fprintf(h, "%s=%d,", strings.TrimSpace(k), s.DeadlinesDays[k])
 		}
 		for _, b := range s.SeverityBands {
-			fmt.Fprintf(h, "%g:%s,", b.Ge, b.Label)
+			fmt.Fprintf(h, "%g:%s,", b.Ge, strings.TrimSpace(b.Label))
 		}
 	}
 	return hex.EncodeToString(h.Sum(nil))[:16]
 }
 
+func writeBoolMapKeys(h interface{ Write([]byte) (int, error) }, prefix string, m map[string]bool) {
+	keys := make([]string, 0, len(m))
+	for k, v := range m {
+		if v {
+			keys = append(keys, k)
+		}
+	}
+	sort.Strings(keys)
+	fmt.Fprintf(h, "%s=%s;", prefix, strings.Join(keys, "|"))
+}
 func writeMap(h interface{ Write([]byte) (int, error) }, prefix string, m map[string]string) {
 	fmt.Fprintf(h, "%s{", prefix)
 	for _, k := range sortedStrMapKeys(m) {
