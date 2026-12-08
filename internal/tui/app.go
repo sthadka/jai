@@ -374,6 +374,8 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.syncing = false
 		if msg.Err != nil {
 			a.syncStatus = "sync error"
+		} else if msg.Warn != "" {
+			a.syncStatus = "synced " + time.Now().Format("15:04") + " (" + msg.Warn + ")"
 		} else {
 			a.syncStatus = "synced " + time.Now().Format("15:04")
 		}

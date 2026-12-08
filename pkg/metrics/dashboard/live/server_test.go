@@ -194,6 +194,37 @@ CREATE TABLE jai.priorities (jira_id VARCHAR, name VARCHAR, rank BIGINT, status_
 	assertOrder(t, rowStrings(t, body, "slice"), []string{"High", "Blocker"})
 }
 
+// TestLivePriorityUnrankedSortsLast proves a priority value absent from the
+// priorities table (e.g. a newly-created Jira priority ahead of the next
+// sync) sorts after all ranked ones instead of ahead of them.
+func TestLivePriorityUnrankedSortsLast(t *testing.T) {
+	dbPath := buildFixtureDBWithOptions(t, `
+CREATE TABLE jai.priorities (jira_id VARCHAR, name VARCHAR, rank BIGINT, status_color VARCHAR);
+INSERT INTO jai.priorities VALUES
+  ('3','Blocker',0,NULL),
+  ('1','High',1,NULL),
+  ('2','Low',2,NULL);
+INSERT INTO jai.fact_issue_flow VALUES
+  (7,'ROX-5','ROX','Bug', TIMESTAMP '2024-05-01', TIMESTAMP '2024-05-02', TIMESTAMP '2024-05-10','Done', 777600, 691200, 0,'done',0,0,0.5,NULL);
+INSERT INTO jai.fact_field_interval VALUES
+  (7,'ROX-5','ROX','priority',0,'9','Trivial','', '', TIMESTAMP '2024-05-01', NULL, 1);
+`)
+	engine, err := NewEngine(EngineConfig{DBPath: dbPath, DoneResolutions: []string{"Done"}})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	t.Cleanup(func() { engine.Close() })
+	srv := NewServer(engine, []string{"ROX"}, int64(7))
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+
+	status, body := getJSON(t, ts.URL+"/q?measure=lead_time&slice=priority&cohort=delivered")
+	if status != 200 {
+		t.Fatalf("expected 200, got %d: %+v", status, body)
+	}
+	assertOrder(t, rowStrings(t, body, "slice"), []string{"Blocker", "High", "Trivial"})
+}
+
 // TestLiveRejectsNonWhitelisted proves /q rejects a non-whitelisted measure with 4xx.
 func TestLiveRejectsNonWhitelisted(t *testing.T) {
 	ts, _ := newLiveTestServer(t)
@@ -244,6 +275,36 @@ func TestLiveMetaProjects(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("expected ROX in /meta projects, got %+v", body["projects"])
+	}
+}
+
+// TestLiveMetaPrioritiesRanked proves /meta tells the SPA whether priority
+// rank ordering is available (priorities table populated): true for the
+// standard fixture, false for a pre-first-sync DB with an empty table.
+func TestLiveMetaPrioritiesRanked(t *testing.T) {
+	ts, _ := newLiveTestServer(t)
+	status, body := getJSON(t, ts.URL+"/meta")
+	if status != 200 {
+		t.Fatalf("expected 200, got %d", status)
+	}
+	if body["priorities_ranked"] != true {
+		t.Fatalf("priorities_ranked = %v, want true for populated priorities table", body["priorities_ranked"])
+	}
+
+	dbPath := buildFixtureDBWithOptions(t, `
+CREATE TABLE jai.priorities (jira_id VARCHAR, name VARCHAR, rank BIGINT, status_color VARCHAR);
+`)
+	engine, err := NewEngine(EngineConfig{DBPath: dbPath, DoneResolutions: []string{"Done"}})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	t.Cleanup(func() { engine.Close() })
+	srv := NewServer(engine, []string{"ROX"}, int64(7))
+	ts2 := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts2.Close)
+	_, body = getJSON(t, ts2.URL+"/meta")
+	if body["priorities_ranked"] != false {
+		t.Fatalf("priorities_ranked = %v, want false for empty priorities table", body["priorities_ranked"])
 	}
 }
 

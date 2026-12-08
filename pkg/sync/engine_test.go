@@ -73,6 +73,46 @@ func TestSyncPriorities(t *testing.T) {
 	}
 }
 
+// TestSyncPrioritiesEmptyResponsePreservesExisting proves an empty priority
+// list from Jira (e.g. a transient/misconfigured endpoint returning HTTP 200
+// []) never wipes the previously synced priorities table.
+func TestSyncPrioritiesEmptyResponsePreservesExisting(t *testing.T) {
+	mode := "full"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/rest/api/3/priority" {
+			http.NotFound(w, r)
+			return
+		}
+		if mode == "empty" {
+			_ = json.NewEncoder(w).Encode([]map[string]string{})
+			return
+		}
+		_ = json.NewEncoder(w).Encode([]map[string]string{
+			{"id": "1", "name": "Highest"},
+			{"id": "2", "name": "High"},
+		})
+	}))
+	defer srv.Close()
+
+	e := newTestEngine(t, srv.URL)
+	if err := e.SyncPriorities(context.Background()); err != nil {
+		t.Fatalf("initial SyncPriorities: %v", err)
+	}
+
+	mode = "empty"
+	if err := e.SyncPriorities(context.Background()); err == nil {
+		t.Fatal("expected error for empty priority list, got nil")
+	}
+
+	var n int
+	if err := e.db.QueryRow(`SELECT count(*) FROM priorities`).Scan(&n); err != nil {
+		t.Fatalf("count priorities: %v", err)
+	}
+	if n != 2 {
+		t.Fatalf("priorities wiped by empty response: got %d rows, want 2", n)
+	}
+}
+
 func TestVerifyAuth_OK(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(jira.MySelf{DisplayName: "Test User"})

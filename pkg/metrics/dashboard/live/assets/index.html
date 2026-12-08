@@ -437,13 +437,16 @@ function baseOption(o) {
   return opt;
 }
 
+// Ranked only when /meta reports a populated priorities table — otherwise /q
+// falls back to count order and row order must not be preserved.
+function prioritiesRanked() { return !!(META && META.priorities_ranked); }
 function yVal(row, panel) { return row[statKey(panel)]; }
 
 function barOption(panel, rows) {
   const segs = [...new Set(rows.map(r => r.segment))];
   const hasSeg = state.segment && state.segment !== "none" && segs.length > 1 && segs.some(s => s !== "");
   const pts = rows.map(r => ({ x: r.slice, series: r.segment, y: Number(yVal(r, panel) || 0) }));
-  return catBarOption(pts, hasSeg, panel.slice === "priority");
+  return catBarOption(pts, hasSeg, panel.slice === "priority" && prioritiesRanked());
 }
 
 function lineOption(panel, rows) {
@@ -451,7 +454,7 @@ function lineOption(panel, rows) {
   const segs = [...new Set(rows.map(r => r.segment))];
   const hasSeg = state.segment && state.segment !== "none" && segs.length > 1 && segs.some(s => s !== "");
   const pts = rows.map(r => ({ x: r.slice, series: r.segment, y: Number(yVal(r, panel)) }));
-  return catLineOption(pts, hasSeg, area, panel.slice === "priority");
+  return catLineOption(pts, hasSeg, area, panel.slice === "priority" && prioritiesRanked());
 }
 function gradient(color) {
   return { color: new echarts.graphic.LinearGradient(0, 0, 0, 1, [{ offset: 0, color: color + "55" }, { offset: 1, color: color + "05" }]) };
@@ -524,9 +527,11 @@ function pieOption(pts) {
   });
 }
 
-function sqlScatterOption(pts, hasSeg) {
+function sqlScatterOption(pts, hasSeg, keepRowOrder) {
   const pal = palette();
-  const cats = [...new Set(pts.map(p => p.x))].sort();
+  const cats = keepRowOrder
+    ? [...new Set(pts.map(p => p.x))].slice(0, 40)
+    : [...new Set(pts.map(p => p.x))].sort();
   const segs = hasSeg ? [...new Set(pts.map(p => p.series))] : [""];
   const series = segs.map((s, i) => ({
     name: s === "" ? "(value)" : s, type: "scatter", symbolSize: 10,
@@ -544,7 +549,7 @@ function scatterOption(panel, rows) {
   const t = theme();
   // Priority slices keep the server's rank order (jai.priorities via /q);
   // everything else sorts by p50 descending as before.
-  const sorted = (panel.slice === "priority"
+  const sorted = (panel.slice === "priority" && prioritiesRanked()
     ? rows.slice()
     : rows.slice().sort((a, b) => Number(b.p50 || 0) - Number(a.p50 || 0))).slice(0, 40);
   const names = sorted.map(r => r.slice);
@@ -723,10 +728,11 @@ async function refreshQueryPanels() {
         qp.chartDiv.style.display = "";
         if (!pts.length) { qp.chart.clear(); qp.statusEl.textContent = "no data in scope"; return; }
         let option;
-        if (chartType === "line" || chartType === "area") option = catLineOption(pts, hasSeg, chartType === "area");
-        else if (chartType === "scatter") option = sqlScatterOption(pts, hasSeg);
+        const keepOrder = spec.x === "priority" && prioritiesRanked();
+        if (chartType === "line" || chartType === "area") option = catLineOption(pts, hasSeg, chartType === "area", keepOrder);
+        else if (chartType === "scatter") option = sqlScatterOption(pts, hasSeg, keepOrder);
         else if (chartType === "pie") option = pieOption(pts);
-        else option = catBarOption(pts, hasSeg);
+        else option = catBarOption(pts, hasSeg, keepOrder);
         qp.chart.setOption(option, true);
         qp.chart.resize();
       }
@@ -999,10 +1005,11 @@ function renderSqlChart() {
     chartDiv.style.display = "";
     if (!sqlChartInst) sqlChartInst = echarts.init(chartDiv, null, { renderer: "canvas" });
     let option;
-    if (chartType === "line" || chartType === "area") option = catLineOption(pts, hasSeg, chartType === "area");
-    else if (chartType === "scatter") option = sqlScatterOption(pts, hasSeg);
+    const keepOrder = spec.x === "priority" && prioritiesRanked();
+    if (chartType === "line" || chartType === "area") option = catLineOption(pts, hasSeg, chartType === "area", keepOrder);
+    else if (chartType === "scatter") option = sqlScatterOption(pts, hasSeg, keepOrder);
     else if (chartType === "pie") option = pieOption(pts);
-    else option = catBarOption(pts, hasSeg);
+    else option = catBarOption(pts, hasSeg, keepOrder);
     sqlChartInst.setOption(option, true);
     sqlChartInst.resize();
   }

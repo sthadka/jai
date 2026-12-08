@@ -47,7 +47,9 @@ func (duckdbEmitter) arrayContains(col, val string) string {
 
 // priorityRankExpr orders the priority column by the synced Jira rank from the
 // attached jai.priorities table. TRY_CAST because sqlite_all_varchar scans the
-// rank column as VARCHAR; unranked values share the COALESCE fallback.
+// rank column as VARCHAR; MIN() keeps the scalar subquery unconditionally
+// single-row even if duplicate priority names ever appear; values absent from
+// the table yield NULL, which the ORDER BY positions with NULLS LAST.
 func (duckdbEmitter) priorityRankExpr(col string) string {
-	return fmt.Sprintf("COALESCE(TRY_CAST((SELECT p.rank FROM jai.priorities p WHERE p.name = %s) AS BIGINT), 1000000)", col)
+	return fmt.Sprintf("(SELECT MIN(TRY_CAST(p.rank AS BIGINT)) FROM jai.priorities p WHERE p.name = %s)", col)
 }

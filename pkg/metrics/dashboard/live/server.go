@@ -190,15 +190,24 @@ func (s *Server) handleMeta(w http.ResponseWriter, r *http.Request) {
 	gen := s.generation
 	s.mu.RUnlock()
 	sort.Strings(projects)
+	// Tell the SPA whether priority slices/segments arrive in Jira rank order
+	// (priorities table populated). On a pre-first-sync DB the rank subquery
+	// yields NULL and /q falls back to count order, so the SPA must not keep
+	// row order either. Best-effort: any error degrades to false.
+	prioritiesRanked := false
+	if rows, err := s.engine.Query("SELECT 1 AS x FROM jai.priorities LIMIT 1"); err == nil && len(rows) > 0 {
+		prioritiesRanked = true
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"generation":    gen,
-		"projects":      projects,
-		"measures":      MeasureOptions(),
-		"dimensions":    DimensionOptions(),
-		"grains":        GrainOptions(),
-		"cohorts":       CohortOptionsFor(s.deliveredGenuine),
-		"jira_base_url": s.jiraBaseURL,
-		"csrf_token":    s.exploreToken(),
+		"generation":        gen,
+		"projects":          projects,
+		"measures":          MeasureOptions(),
+		"dimensions":        DimensionOptions(),
+		"grains":            GrainOptions(),
+		"cohorts":           CohortOptionsFor(s.deliveredGenuine),
+		"jira_base_url":     s.jiraBaseURL,
+		"csrf_token":        s.exploreToken(),
+		"priorities_ranked": prioritiesRanked,
 	})
 }
 

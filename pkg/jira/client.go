@@ -443,6 +443,10 @@ func (c *Client) Fields(ctx context.Context) ([]*Field, error) {
 
 // Priorities fetches the instance's priority list in rank order (a single
 // unpaginated call) and assigns Rank from list position.
+// Note: /rest/api/3/priority is marked deprecated in Atlassian's REST v3 docs
+// with no removal date; it is preferred over /priority/search because the
+// latter requires the stricter manage:jira-configuration OAuth scope while
+// this endpoint works with the same user API-token scope as everything else.
 func (c *Client) Priorities(ctx context.Context) ([]Priority, error) {
 	var ps []Priority
 	if err := c.get(ctx, "/rest/api/3/priority", &ps); err != nil {

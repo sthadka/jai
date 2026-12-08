@@ -239,20 +239,45 @@ func (e *Engine) SyncProjects(ctx context.Context) {
 	}
 }
 
+// priorityFetcher and priorityReplacer are the optional seams a sync engine
+// uses for priority ordering. *jira.Client and *store.DB implement them, but
+// they are deliberately NOT part of the exported JiraClient/Store seam
+// interfaces: adding required methods there would break v7 embedders. An
+// embedder whose implementation lacks either interface gets a silent no-op.
+type priorityFetcher interface {
+	Priorities(ctx context.Context) ([]jira.Priority, error)
+}
+
+type priorityReplacer interface {
+	ReplacePriorities(ps []*db.Priority) error
+}
+
 // SyncPriorities fetches the instance's priority list (served in configured
 // rank order — the order JQL ORDER BY priority uses) and replaces the
 // priorities table, so admin reorders and deletions land on the next sync.
-// One unpaginated call.
+// One unpaginated call. An empty list from Jira is an error, never a wipe of
+// the previously synced priorities.
 func (e *Engine) SyncPriorities(ctx context.Context) error {
-	ps, err := e.client.Priorities(ctx)
+	fetcher, ok := e.client.(priorityFetcher)
+	if !ok {
+		return nil
+	}
+	ps, err := fetcher.Priorities(ctx)
 	if err != nil {
 		return fmt.Errorf("fetching priorities: %w", err)
+	}
+	if len(ps) == 0 {
+		return fmt.Errorf("jira returned empty priority list; preserving existing priorities")
 	}
 	rows := make([]*db.Priority, len(ps))
 	for i, p := range ps {
 		rows[i] = &db.Priority{JiraID: p.ID, Name: p.Name, Rank: p.Rank, StatusColor: p.StatusColor}
 	}
-	return e.db.ReplacePriorities(rows)
+	replacer, ok := e.db.(priorityReplacer)
+	if !ok {
+		return nil
+	}
+	return replacer.ReplacePriorities(rows)
 }
 
 // DiscoverFields fetches field metadata from Jira and populates field_map.

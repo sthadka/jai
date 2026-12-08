@@ -107,6 +107,12 @@ func (w *BackgroundWorker) runSync(ctx context.Context) {
 				w.mu.Unlock()
 			}
 		}
+		// Priority ranks drive JQL ORDER BY priority and the dashboard; refresh
+		// independently of field discovery so a transient failure retries on the
+		// next tick instead of silently pinning stale ranks for its lifetime.
+		if perr := w.engine.SyncPriorities(ctx); perr != nil {
+			w.engine.warnf("warning: background priority sync failed: %v\n", perr)
+		}
 		ch, err = w.engine.Sync(ctx, false, false, "")
 	}
 	if err == nil {

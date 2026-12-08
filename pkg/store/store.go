@@ -65,7 +65,6 @@ type Store interface {
 	PruneProjects(projects []string) (int64, error)
 	RebuildFTS() error
 	RecordRetryError(id int64, errMsg string) error
-	ReplacePriorities(ps []*Priority) error
 	ResetChangelogSyncTimestamps() (int64, error)
 	SetResumeCursor(source, cursor string) error
 	TotalIssueCount() (int, error)

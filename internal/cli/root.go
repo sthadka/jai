@@ -208,6 +208,11 @@ func (app *CLI) runAutoSync(ctx context.Context) {
 }
 
 func (app *CLI) runSyncSynchronous(ctx context.Context) {
+	// Keep priority ranks fresh for JQL ORDER BY priority — non-fatal, cached
+	// reads still work offline without it.
+	if err := app.engine.Sync.SyncPriorities(ctx); err != nil {
+		fmt.Fprintf(os.Stderr, "warning: priority sync failed: %v\n", err)
+	}
 	ch, err := app.engine.Sync.Sync(ctx, false, false, "")
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "sync: %v\n", err)
