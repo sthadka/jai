@@ -133,22 +133,12 @@ var (
 )
 
 func normalizeScope(projects []string) []string {
-	if len(projects) == 0 {
+	out := dedupeStrings(projects)
+	if len(out) == 0 {
 		return nil
 	}
-	out := dedupStrings(projects)
-	for i := range out {
-		out[i] = strings.TrimSpace(out[i])
-	}
-	out = dedupStrings(out)
-	var filtered []string
-	for _, p := range out {
-		if p != "" {
-			filtered = append(filtered, p)
-		}
-	}
-	sort.Strings(filtered)
-	return filtered
+	sort.Strings(out)
+	return out
 }
 
 func scopeEqual(a, b []string) bool {
