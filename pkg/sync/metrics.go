@@ -65,13 +65,22 @@ func (m *metricWriter) refreshTouched(keys []string) error {
 	// Incremental binds one SQL variable per key; beyond SQLite's limit (32766)
 	// the parameterized query fails. A touch set that large is effectively a full
 	// sync, so rebuild all facts instead — correct and avoids the variable cap.
+	now := m.clk.Now().UTC()
 	if len(keys) > maxIncrementalKeys {
-		_, err := m.builder.BuildAll(m.clk.Now().UTC(), nil)
+		_, err := m.builder.BuildAll(now, nil)
 		return err
 	}
-	_, err := m.builder.Incremental(m.clk.Now().UTC(), keys)
+	_, err := m.builder.Incremental(now, keys)
 	if errors.Is(err, metrics.ErrFullRebuildRequired) {
-		_, err = m.builder.BuildAll(m.clk.Now().UTC(), nil)
+		res, berr := m.builder.EnsureBuilt(now, nil)
+		if berr != nil {
+			return berr
+		}
+		if res != nil && res.Reused {
+			_, err = m.builder.Incremental(now, keys)
+			return err
+		}
+		return nil
 	}
 	return err
 }
