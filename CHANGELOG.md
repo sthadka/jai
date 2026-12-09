@@ -1,5 +1,20 @@
 # Changelog
 
+## [7.1.0](https://github.com/sthadka/jai/compare/v7.0.1...v7.1.0) (2026-12-09)
+
+
+### Features
+
+* **metrics:** order live-dashboard priority slices/segments by Jira rank ([98ae41b](https://github.com/sthadka/jai/commit/98ae41b4f92c4e725ad132ce15c655dd0f59b6e2))
+* **sync:** fetch Jira priority list into a priorities table ([8ca088e](https://github.com/sthadka/jai/commit/8ca088ec236b59a041c491622c2cf0f7c7ce5cd0))
+
+
+### Bug Fixes
+
+* address PR [#64](https://github.com/sthadka/jai/issues/64) code review findings ([908e22c](https://github.com/sthadka/jai/commit/908e22ce9d0c12367be0cf1b3baa74c3d9f0a1ec))
+* **jql:** ORDER BY priority ranks by Jira's configured order, not alphabetically ([7c5f5dd](https://github.com/sthadka/jai/commit/7c5f5dd4f11a02a1c865eae9404df5a2633f74ac))
+* **metrics:** rank-order priority charts on curated dashboard panels ([28df69d](https://github.com/sthadka/jai/commit/28df69dceb0dfa344a7a13f4b410dc55dfcfefe9))
+
 ## [7.0.1](https://github.com/sthadka/jai/compare/v7.0.0...v7.0.1) (2026-12-08)
 
 
