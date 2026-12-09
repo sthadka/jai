@@ -62,6 +62,9 @@ func TestSyncPriorities(t *testing.T) {
 		}
 		got = append(got, name)
 	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("rows: %v", err)
+	}
 	want := []string{"Highest", "High", "Low"}
 	if len(got) != len(want) {
 		t.Fatalf("expected %v, got %v", want, got)

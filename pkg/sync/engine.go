@@ -262,6 +262,10 @@ func (e *Engine) SyncPriorities(ctx context.Context) error {
 	if !ok {
 		return nil
 	}
+	replacer, ok := e.db.(priorityReplacer)
+	if !ok {
+		return nil
+	}
 	ps, err := fetcher.Priorities(ctx)
 	if err != nil {
 		return fmt.Errorf("fetching priorities: %w", err)
@@ -272,10 +276,6 @@ func (e *Engine) SyncPriorities(ctx context.Context) error {
 	rows := make([]*db.Priority, len(ps))
 	for i, p := range ps {
 		rows[i] = &db.Priority{JiraID: p.ID, Name: p.Name, Rank: p.Rank, StatusColor: p.StatusColor}
-	}
-	replacer, ok := e.db.(priorityReplacer)
-	if !ok {
-		return nil
 	}
 	return replacer.ReplacePriorities(rows)
 }

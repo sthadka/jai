@@ -170,7 +170,7 @@ func TestLivePrioritySegmentOrdersByRank(t *testing.T) {
 }
 
 // TestLivePriorityUnrankedFallsBackToCount proves the degraded state: when the
-// priorities table exists but is empty (pre-first-sync DB — migration 26
+// priorities table exists but is empty (pre-first-sync DB — migration 27
 // guarantees the table itself), priority values order by count DESC exactly as
 // before, and the query still succeeds.
 func TestLivePriorityUnrankedFallsBackToCount(t *testing.T) {
