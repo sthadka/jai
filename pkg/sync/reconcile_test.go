@@ -278,7 +278,7 @@ func TestReconcileFields_CapExceededAppliesDirectly(t *testing.T) {
 		// at 1, this 2-issue change set exceeds it and must be applied directly.
 		mk := func(key string) *jira.Issue {
 			f, _ := json.Marshal(map[string]interface{}{"summary": "x", "customfield_10019": "1|fresh:"})
-			return &jira.Issue{ID: key, Key: key, Fields: f}
+			return &jira.Issue{ID: jira.FlexID(key), Key: key, Fields: f}
 		}
 		json.NewEncoder(w).Encode(jira.SearchResponse{Issues: []*jira.Issue{mk("TEST-1"), mk("TEST-2")}})
 	}))

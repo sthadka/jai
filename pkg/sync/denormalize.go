@@ -58,6 +58,384 @@ var systemFieldColumns = map[string]bool{
 	"comment": true, "issuelinks": true, "attachment": true, "worklog": true,
 }
 
+// CompiledFieldMap holds pre-indexed field_map lookups built once per sync run,
+// eliminating per-issue full-map scans and speculative sprint unmarshals.
+type CompiledFieldMap struct {
+	ByJiraID       map[string]*db.FieldMapping
+	StartDateIDs   []string
+	SecondaryDates []string
+	SprintFieldIDs []string
+}
+
+// CompileFieldMap precomputes start-date and sprint field IDs from fieldMap
+// once per sync run.
+func CompileFieldMap(fieldMap map[string]*db.FieldMapping) *CompiledFieldMap {
+	c := &CompiledFieldMap{ByJiraID: fieldMap}
+	for jiraID, m := range fieldMap {
+		if m == nil {
+			continue
+		}
+		ln := strings.ToLower(strings.TrimSpace(m.Name))
+		lj := strings.ToLower(strings.TrimSpace(m.JiraName))
+		switch {
+		case ln == "start_date" || ln == "start date" || ln == "startdate" || lj == "start date":
+			c.StartDateIDs = append(c.StartDateIDs, jiraID)
+		case ln == "target_start" || ln == "target start" || lj == "target start":
+			c.SecondaryDates = append(c.SecondaryDates, jiraID)
+		case ln == "sprint" || lj == "sprint":
+			if strings.HasPrefix(jiraID, "customfield_") {
+				c.SprintFieldIDs = append(c.SprintFieldIDs, jiraID)
+			}
+		}
+	}
+	return c
+}
+
+// DenormalizeBundle extracts Issue, Extra, Links, Comments, and Attachments from
+// an already-decoded *jira.Issue in a single pass over apiIssue.Fields, avoiding
+// redundant json.Marshal and repeated full-issue json.Unmarshal calls.
+func DenormalizeBundle(apiIssue *jira.Issue, compiled *CompiledFieldMap) (*db.IssueBundle, error) {
+	if apiIssue == nil {
+		return nil, fmt.Errorf("nil api issue")
+	}
+	if compiled == nil {
+		compiled = CompileFieldMap(nil)
+	}
+
+	var fields jira.IssueFields
+	if err := json.Unmarshal(apiIssue.Fields, &fields); err != nil {
+		return nil, err
+	}
+
+	// Assemble RawJSON directly from apiIssue fields without re-marshaling Fields.
+	var rawBuf strings.Builder
+	rawBuf.Grow(len(apiIssue.Fields) + len(apiIssue.ID) + len(apiIssue.Key) + 32)
+	rawBuf.WriteString(`{"id":`)
+	idJSON, _ := json.Marshal(string(apiIssue.ID))
+	rawBuf.Write(idJSON)
+	rawBuf.WriteString(`,"key":`)
+	keyJSON, _ := json.Marshal(apiIssue.Key)
+	rawBuf.Write(keyJSON)
+	rawBuf.WriteString(`,"fields":`)
+	if len(apiIssue.Fields) > 0 {
+		rawBuf.Write(apiIssue.Fields)
+	} else {
+		rawBuf.WriteString(`null`)
+	}
+	rawBuf.WriteByte('}')
+
+	issue := &db.Issue{
+		ID:      string(apiIssue.ID),
+		Key:     apiIssue.Key,
+		Summary: fields.Summary,
+		RawJSON: rawBuf.String(),
+	}
+
+	if fields.Project != nil {
+		issue.Project = fields.Project.Key
+	}
+	if fields.IssueType != nil {
+		issue.Type = fields.IssueType.Name
+	}
+	if fields.Description != nil {
+		issue.Description = jira.ADFToPlaintext(fields.Description)
+	}
+	if fields.Status != nil {
+		issue.Status = fields.Status.Name
+		if fields.Status.StatusCategory != nil {
+			issue.StatusCategory = fields.Status.StatusCategory.Name
+		}
+	}
+	if fields.Priority != nil {
+		issue.Priority = fields.Priority.Name
+	}
+	if fields.Assignee != nil {
+		issue.Assignee = fields.Assignee.DisplayName
+		issue.AssigneeEmail = fields.Assignee.EmailAddress
+	}
+	if fields.Reporter != nil {
+		issue.Reporter = fields.Reporter.DisplayName
+	}
+	issue.Created = normalizeDate(fields.Created)
+	issue.Updated = normalizeDate(fields.Updated)
+	issue.Resolved = normalizeDate(fields.ResolutionDate)
+
+	if len(fields.Labels) > 0 {
+		issue.Labels = marshalJSONArray(fields.Labels)
+	}
+	if len(fields.Components) > 0 {
+		names := make([]string, len(fields.Components))
+		for i, c := range fields.Components {
+			names[i] = c.Name
+		}
+		issue.Components = marshalJSONArray(names)
+	}
+	if len(fields.FixVersions) > 0 {
+		names := make([]string, len(fields.FixVersions))
+		for i, v := range fields.FixVersions {
+			names[i] = v.Name
+		}
+		issue.FixVersion = marshalJSONArray(names)
+	}
+	if fields.Parent != nil {
+		issue.ParentKey = fields.Parent.Key
+	}
+	if fields.Resolution != nil {
+		issue.Resolution = fields.Resolution.Name
+	}
+	issue.DueDate = normalizeDate(fields.DueDate)
+	if fields.TimeOriginalEstimate != nil {
+		issue.OriginalEstimate = sql.NullInt64{Int64: *fields.TimeOriginalEstimate, Valid: true}
+	}
+	if fields.TimeSpent != nil {
+		issue.TimeSpent = sql.NullInt64{Int64: *fields.TimeSpent, Valid: true}
+	}
+	if fields.TimeEstimate != nil {
+		issue.RemainingEstimate = sql.NullInt64{Int64: *fields.TimeEstimate, Valid: true}
+	}
+	if len(fields.Subtasks) > 0 {
+		keys := make([]string, len(fields.Subtasks))
+		for i, s := range fields.Subtasks {
+			keys[i] = s.Key
+		}
+		issue.SubtaskKeys = marshalJSONArray(keys)
+	}
+
+	var rawFields map[string]json.RawMessage
+	_ = json.Unmarshal(apiIssue.Fields, &rawFields)
+
+	if sprintID, sprintName, found := extractSprintCompiled(rawFields, compiled.SprintFieldIDs); found {
+		issue.SprintID = sql.NullInt64{Int64: int64(sprintID), Valid: true}
+		issue.SprintName = sprintName
+	}
+	issue.StartDate = extractStartDateCompiled(rawFields, compiled)
+
+	extra := make(map[string]interface{}, 8)
+	if fields.Creator != nil && fields.Creator.DisplayName != "" {
+		extra["creator"] = fields.Creator.DisplayName
+	}
+	if len(fields.Environment) > 0 && string(fields.Environment) != "null" {
+		if env := jira.ADFToPlaintext(fields.Environment); env != "" {
+			extra["environment"] = env
+		}
+	}
+	if fields.Security != nil && fields.Security.Name != "" {
+		extra["security_level"] = fields.Security.Name
+	}
+	if fields.Votes != nil {
+		extra["votes"] = fields.Votes.Votes
+	}
+	if fields.Watches != nil {
+		extra["watchers"] = fields.Watches.WatchCount
+	}
+	if fields.WorkRatio != nil && *fields.WorkRatio >= 0 {
+		extra["work_ratio"] = *fields.WorkRatio
+	}
+	if d := normalizeDate(fields.StatusCategoryChangeDate); d != "" {
+		extra["status_category_changed"] = d
+	}
+	if len(fields.AffectsVersions) > 0 {
+		names := make([]string, len(fields.AffectsVersions))
+		for i, v := range fields.AffectsVersions {
+			names[i] = v.Name
+		}
+		extra["affects_versions"] = marshalJSONArray(names)
+	}
+
+	// Iterate sparse rawFields instead of dense fieldMap.
+	var custom map[string]interface{}
+	for jiraID, rawVal := range rawFields {
+		if systemFieldColumns[jiraID] || len(rawVal) == 0 || string(rawVal) == "null" {
+			continue
+		}
+		mapping, ok := compiled.ByJiraID[jiraID]
+		if !ok || mapping == nil {
+			continue
+		}
+		val := extractFieldValue(rawVal, mapping.Type)
+		if val == nil || val == "" {
+			continue
+		}
+		if mapping.IsColumn {
+			if mapping.Name != "start_date" {
+				extra[mapping.Name] = val
+			}
+		} else {
+			if custom == nil {
+				custom = make(map[string]interface{}, 8)
+			}
+			custom[jiraID] = val
+		}
+	}
+	if len(custom) > 0 {
+		b, err := json.Marshal(custom)
+		if err != nil {
+			return nil, err
+		}
+		extra["custom_fields"] = string(b)
+	} else {
+		extra["custom_fields"] = nil
+	}
+
+	bundle := &db.IssueBundle{
+		Issue:       issue,
+		Extra:       extra,
+		Links:       extractLinksFromFields(apiIssue.Key, &fields),
+		UpdateLinks: true,
+	}
+	if fields.Comment != nil && len(fields.Comment.Comments) > 0 {
+		comments := make([]*db.Comment, 0, len(fields.Comment.Comments))
+		for _, c := range fields.Comment.Comments {
+			dbC := &db.Comment{
+				ID:       c.ID,
+				IssueKey: apiIssue.Key,
+				Body:     jira.ADFToPlaintext(c.Body),
+				Created:  normalizeDate(c.Created),
+				Updated:  normalizeDate(c.Updated),
+			}
+			if c.Author != nil {
+				dbC.Author = c.Author.DisplayName
+				dbC.AuthorEmail = c.Author.EmailAddress
+			}
+			comments = append(comments, dbC)
+		}
+		bundle.Comments = comments
+		bundle.UpdateCommentsText = true
+	}
+	if rawAtt, ok := rawFields["attachment"]; ok && len(rawAtt) > 0 && string(rawAtt) != "null" {
+		atts := make([]*db.Attachment, 0, len(fields.Attachment))
+		for _, a := range fields.Attachment {
+			atts = append(atts, &db.Attachment{
+				ID:       a.ID,
+				IssueKey: apiIssue.Key,
+				Filename: a.Filename,
+				Size:     a.Size,
+				MimeType: a.MimeType,
+				Author:   a.Author.DisplayName,
+				Created:  normalizeDate(a.Created),
+				URL:      a.Content,
+			})
+		}
+		bundle.Attachments = atts
+		bundle.UpdateAttachments = true
+	}
+	return bundle, nil
+}
+
+func extractLinksFromFields(issueKey string, fields *jira.IssueFields) []db.IssueLink {
+	if len(fields.IssueLinks) == 0 {
+		return nil
+	}
+	links := make([]db.IssueLink, 0, len(fields.IssueLinks))
+	for _, l := range fields.IssueLinks {
+		if l.InwardIssue != nil {
+			status := ""
+			if l.InwardIssue.Fields.Status != nil {
+				status = l.InwardIssue.Fields.Status.Name
+			}
+			links = append(links, db.IssueLink{
+				ID:            l.ID + "_in",
+				IssueKey:      issueKey,
+				LinkType:      l.Type.Inward,
+				Direction:     "inward",
+				LinkedKey:     l.InwardIssue.Key,
+				LinkedSummary: l.InwardIssue.Fields.Summary,
+				LinkedStatus:  status,
+				LinkedProject: extractProjectFromKey(l.InwardIssue.Key),
+			})
+		}
+		if l.OutwardIssue != nil {
+			status := ""
+			if l.OutwardIssue.Fields.Status != nil {
+				status = l.OutwardIssue.Fields.Status.Name
+			}
+			links = append(links, db.IssueLink{
+				ID:            l.ID + "_out",
+				IssueKey:      issueKey,
+				LinkType:      l.Type.Outward,
+				Direction:     "outward",
+				LinkedKey:     l.OutwardIssue.Key,
+				LinkedSummary: l.OutwardIssue.Fields.Summary,
+				LinkedStatus:  status,
+				LinkedProject: extractProjectFromKey(l.OutwardIssue.Key),
+			})
+		}
+	}
+	return links
+}
+
+func extractSprintCompiled(rawFields map[string]json.RawMessage, sprintIDs []string) (int, string, bool) {
+	tryParse := func(rawVal json.RawMessage) (int, string, bool) {
+		if len(rawVal) == 0 || rawVal[0] != '[' {
+			return 0, "", false
+		}
+		var sprints []struct {
+			ID    int    `json:"id"`
+			Name  string `json:"name"`
+			State string `json:"state"`
+		}
+		if err := json.Unmarshal(rawVal, &sprints); err != nil {
+			return 0, "", false
+		}
+		for _, s := range sprints {
+			if s.State == "active" {
+				return s.ID, s.Name, true
+			}
+		}
+		return 0, "", false
+	}
+	for _, id := range sprintIDs {
+		if rawVal, ok := rawFields[id]; ok {
+			if sid, sname, found := tryParse(rawVal); found {
+				return sid, sname, true
+			}
+		}
+	}
+	if len(sprintIDs) == 0 {
+		for fieldID, rawVal := range rawFields {
+			if strings.HasPrefix(fieldID, "customfield_") {
+				if sid, sname, found := tryParse(rawVal); found {
+					return sid, sname, true
+				}
+			}
+		}
+	}
+	return 0, "", false
+}
+
+func extractStartDateCompiled(rawFields map[string]json.RawMessage, c *CompiledFieldMap) string {
+	readDate := func(jiraID string) string {
+		raw, ok := rawFields[jiraID]
+		if !ok || len(raw) == 0 || raw[0] != '"' {
+			return ""
+		}
+		var s string
+		if err := json.Unmarshal(raw, &s); err == nil && strings.TrimSpace(s) != "" {
+			return normalizeDate(strings.TrimSpace(s))
+		}
+		return ""
+	}
+	for _, id := range c.StartDateIDs {
+		if d := readDate(id); d != "" {
+			return d
+		}
+	}
+	if d := readDate("customfield_10015"); d != "" {
+		return d
+	}
+	for _, id := range c.SecondaryDates {
+		if d := readDate(id); d != "" {
+			return d
+		}
+	}
+	for _, fallback := range []string{"startDate", "start_date"} {
+		if d := readDate(fallback); d != "" {
+			return d
+		}
+	}
+	return ""
+}
+
 // Denormalize extracts column values from a raw Jira issue JSON blob using the field map.
 // Returns: (fixed IssueFields, extra dynamic columns map).
 func Denormalize(raw []byte, fieldMap map[string]*db.FieldMapping) (*db.Issue, map[string]interface{}, error) {
@@ -72,7 +450,7 @@ func Denormalize(raw []byte, fieldMap map[string]*db.FieldMapping) (*db.Issue, m
 	}
 
 	issue := &db.Issue{
-		ID:      apiIssue.ID,
+		ID:      string(apiIssue.ID),
 		Key:     apiIssue.Key,
 		Summary: fields.Summary,
 		RawJSON: string(raw),

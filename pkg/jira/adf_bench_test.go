@@ -74,3 +74,34 @@ func BenchmarkIssueUnmarshal(b *testing.B) {
 		}
 	}
 }
+
+func TestFlexIDDecodeAndDeepADFDepthGuard(t *testing.T) {
+	for _, tc := range []struct {
+		raw  string
+		want FlexID
+	}{
+		{`{"id":"12345","key":"K-1"}`, "12345"},
+		{`{"id":12345,"key":"K-2"}`, "12345"},
+		{`{"id":null,"key":"K-3"}`, ""},
+	} {
+		var iss Issue
+		if err := json.Unmarshal([]byte(tc.raw), &iss); err != nil {
+			t.Fatalf("unmarshal %s: %v", tc.raw, err)
+		}
+		if iss.ID != tc.want {
+			t.Errorf("unmarshal %s: ID = %q, want %q", tc.raw, iss.ID, tc.want)
+		}
+	}
+
+	// Build 100-level nested ADF (> maxADFDepth=64): must return without stack overflow.
+	var b []byte
+	for range 100 {
+		b = append(b, `{"type":"blockquote","content":[`...)
+	}
+	b = append(b, `{"type":"text","text":"deep"}`...)
+	for range 100 {
+		b = append(b, `]}`...)
+	}
+	_ = ADFToPlaintext(json.RawMessage(b))
+	_ = ADFToMarkdown(json.RawMessage(b))
+}

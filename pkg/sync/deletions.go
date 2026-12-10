@@ -31,7 +31,7 @@ func DetectDeletedKeys(ctx context.Context, database db.Store, client jira.JiraC
 		}
 		for _, issue := range page {
 			if issue.ID != "" {
-				remoteIDs[issue.ID] = true
+				remoteIDs[string(issue.ID)] = true
 			}
 			if issue.Key != "" {
 				remoteKeys[issue.Key] = true

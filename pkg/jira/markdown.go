@@ -19,13 +19,14 @@ import (
 // task lists (- [ ] / - [x]), blockquotes, thematic breaks, fenced/indented code
 // blocks, and the strong/em/strikethrough/code/link inline marks. Plain text is a
 // valid subset and converts to simple paragraphs.
+// gfmMarkdown is a concurrency-safe package-level goldmark parser singleton.
+var gfmMarkdown = goldmark.New(goldmark.WithExtensions(extension.GFM))
+
 func MarkdownToADF(src string) map[string]interface{} {
 	src = strings.ReplaceAll(src, "\r\n", "\n")
 	source := []byte(src)
 
-	md := goldmark.New(goldmark.WithExtensions(extension.GFM))
-	doc := md.Parser().Parse(text.NewReader(source))
-
+	doc := gfmMarkdown.Parser().Parse(text.NewReader(source))
 	r := &adfRenderer{source: source}
 	content := r.renderBlocks(doc)
 	if len(content) == 0 {

@@ -25,7 +25,7 @@ func TestIssueIDStringOrNumber(t *testing.T) {
 			if err := json.Unmarshal([]byte(c.raw), &issue); err != nil {
 				t.Fatalf("unmarshal: %v", err)
 			}
-			if issue.ID != c.want {
+			if string(issue.ID) != c.want {
 				t.Errorf("ID = %q, want %q", issue.ID, c.want)
 			}
 			if issue.Key != "ABC-1" {
