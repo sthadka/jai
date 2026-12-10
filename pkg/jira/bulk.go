@@ -6,8 +6,8 @@ import (
 	"iter"
 	"net/url"
 	"strconv"
-	"sync"
 	"strings"
+	"sync"
 )
 
 const (

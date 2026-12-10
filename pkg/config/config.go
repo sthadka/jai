@@ -137,14 +137,14 @@ type FieldsConfig struct {
 
 // ViewConfig defines a named query view.
 type ViewConfig struct {
-	Name          string      `yaml:"name"`
-	Title         string      `yaml:"title"`
-	Query         string      `yaml:"query"`
-	Columns       []string    `yaml:"columns"`
-	GroupBy       string      `yaml:"group_by"`
-	StatusSummary bool        `yaml:"status_summary"`
-	SortBy        string      `yaml:"sort_by"`
-	SortDesc      bool        `yaml:"sort_desc"`
+	Name          string   `yaml:"name"`
+	Title         string   `yaml:"title"`
+	Query         string   `yaml:"query"`
+	Columns       []string `yaml:"columns"`
+	GroupBy       string   `yaml:"group_by"`
+	StatusSummary bool     `yaml:"status_summary"`
+	SortBy        string   `yaml:"sort_by"`
+	SortDesc      bool     `yaml:"sort_desc"`
 }
 
 // MCPConfig holds MCP server settings.

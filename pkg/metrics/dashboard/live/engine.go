@@ -68,6 +68,7 @@ type EngineConfig struct {
 	// (clamped to [1, 4]). Default (<=1) uses a single persistent process.
 	PoolSize int
 }
+
 // Engine owns one long-lived `duckdb` process in JSON output mode with jai.db
 // ATTACHed READ_ONLY. Queries are serialized over a single stdin/stdout pipe;
 // holding one process is lower latency than a subprocess per query.
