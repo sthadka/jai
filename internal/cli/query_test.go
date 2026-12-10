@@ -332,16 +332,24 @@ func TestJQLIDResolverUsersAndChangelogPrecedence(t *testing.T) {
 	fm := jql.FieldMap{"assignee": {Column: "assignee", Kind: jql.KindString, Entity: true}}
 	resolve := g.jqlIDResolver(fm)
 
-	// 1. users table takes precedence (O(1) PK lookup, no issue_blobs needed).
-	if err := database.UpsertUsersBatch(t.Context(), []db.User{{AccountID: "5f8a00010002000300040005", DisplayName: "Alice FromUsers"}}); err != nil {
+	const sharedID = "5f8a00010002000300040005"
+	// Seed BOTH changelog and users for the same account_id: users must win.
+	if err := database.InsertChangelog(&db.ChangelogEntry{
+		ID: "cl-u-shared", IssueKey: "ROX-1", Field: "assignee",
+		ToValue: sharedID, ToString: "Alice FromChangelog",
+		ChangedAt: "2025-01-01T00:00:00Z",
+	}); err != nil {
+		t.Fatalf("InsertChangelog shared: %v", err)
+	}
+	if err := database.UpsertUsersBatch(t.Context(), []db.User{{AccountID: sharedID, DisplayName: "Alice FromUsers"}}); err != nil {
 		t.Fatalf("UpsertUsersBatch: %v", err)
 	}
-	name, ok, err := resolve("assignee", "5f8a00010002000300040005")
+	name, ok, err := resolve("assignee", sharedID)
 	if err != nil || !ok || name != "Alice FromUsers" {
-		t.Fatalf("users lookup = (%q, %v, %v), want (Alice FromUsers, true, nil)", name, ok, err)
+		t.Fatalf("users precedence lookup = (%q, %v, %v), want (Alice FromUsers, true, nil)", name, ok, err)
 	}
 
-	// 2. changelog fallback when absent from users table.
+	// Changelog fallback when absent from users table.
 	if err := database.InsertChangelog(&db.ChangelogEntry{
 		ID: "cl-u1", IssueKey: "ROX-1", Field: "assignee",
 		ToValue: "5f8a00010002000300040006", ToString: "Bob FromChangelog",

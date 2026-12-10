@@ -1,6 +1,7 @@
 package store
 
 import (
+	"strings"
 	"testing"
 )
 
@@ -133,9 +134,29 @@ func TestUsersUpsertBatchAndLookup(t *testing.T) {
 
 func TestMigration28IndexesAndUsers(t *testing.T) {
 	db := openTestDB(t)
-	// Re-running Migrate must be idempotent.
+	// Re-running Migrate on a fresh DB must be idempotent.
 	if err := db.Migrate(); err != nil {
-		t.Fatalf("second Migrate: %v", err)
+		t.Fatalf("second Migrate (fresh): %v", err)
+	}
+
+	// Simulate an upgraded v27 DB containing the 5 legacy indexes and an issue_blobs row.
+	if err := db.UpsertIssue(&Issue{ID: "28", Key: "ENG-28", Project: "ENG", Summary: "S28", RawJSON: `{"accountId":"acc-blob"}`}, nil); err != nil {
+		t.Fatalf("UpsertIssue: %v", err)
+	}
+	for _, stmt := range []string{
+		`CREATE INDEX IF NOT EXISTS idx_issues_project ON issues(project)`,
+		`CREATE INDEX IF NOT EXISTS idx_comments_issue ON comments(issue_key)`,
+		`CREATE INDEX IF NOT EXISTS idx_changelog_issue ON changelog(issue_key)`,
+		`CREATE INDEX IF NOT EXISTS idx_ffi_gen_issue ON fact_field_interval(generation, issue_key)`,
+		`CREATE INDEX IF NOT EXISTS idx_fim_gen_issue ON fact_issue_membership(generation, issue_key)`,
+		`DELETE FROM schema_version WHERE version = 28`,
+	} {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatalf("setup v27 %q: %v", stmt, err)
+		}
+	}
+	if err := db.Migrate(); err != nil {
+		t.Fatalf("Migrate (v27->v28 upgrade): %v", err)
 	}
 
 	hasIndex := func(name string) bool {
@@ -160,5 +181,21 @@ func TestMigration28IndexesAndUsers(t *testing.T) {
 		if !hasIndex(created) {
 			t.Errorf("expected index %s from migration v28", created)
 		}
+	}
+	// Verify idx_issues_resolved is a partial index.
+	var idxSQL string
+	if err := db.ReadDB().QueryRow(`SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_issues_resolved'`).Scan(&idxSQL); err != nil {
+		t.Fatalf("query idx_issues_resolved sql: %v", err)
+	}
+	if !strings.Contains(idxSQL, "WHERE resolved IS NOT NULL") {
+		t.Errorf("idx_issues_resolved must be a partial index, got: %s", idxSQL)
+	}
+	// Verify migration v28 did not scan/backfill from issue_blobs.
+	var userCnt int
+	if err := db.ReadDB().QueryRow(`SELECT COUNT(*) FROM users`).Scan(&userCnt); err != nil {
+		t.Fatalf("count users: %v", err)
+	}
+	if userCnt != 0 {
+		t.Errorf("users count after v28 migration = %d, want 0 (must not scan issue_blobs)", userCnt)
 	}
 }

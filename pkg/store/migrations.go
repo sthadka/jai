@@ -771,7 +771,7 @@ var migrations = []migration{
 				`CREATE INDEX IF NOT EXISTS idx_issues_priority_lower ON issues(LOWER(priority), updated DESC)`,
 				`CREATE INDEX IF NOT EXISTS idx_issues_resolved ON issues(resolved) WHERE resolved IS NOT NULL AND resolved <> ''`,
 				`CREATE INDEX IF NOT EXISTS idx_priorities_name ON priorities(name, rank)`,
-				`CREATE INDEX IF NOT EXISTS idx_changelog_field_to_value ON changelog(field, to_value, to_string) WHERE to_value IS NOT NULL AND to_value <> ''`,
+				`CREATE INDEX IF NOT EXISTS idx_changelog_field_to_value ON changelog(field, to_value, to_string)`,
 				// Indexed users lookup table replacing issue_blobs.raw_json LIKE scans.
 				`CREATE TABLE IF NOT EXISTS users (
 					account_id   TEXT PRIMARY KEY,
