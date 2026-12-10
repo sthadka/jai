@@ -131,24 +131,42 @@ func (app *CLI) handleFieldsSuggest(key string) error {
 	}
 	rows.Close()
 
-	// Check which fields have non-null values for the given issue.
+	// Fetch all custom column values for this issue in a single SELECT.
 	var populated []map[string]interface{}
-	for _, cf := range customFields {
-		// Use dynamic SQL to check if the field is non-null for this issue.
-		checkSQL := fmt.Sprintf(`SELECT 1 FROM issues WHERE key = ? AND "%s" IS NOT NULL AND "%s" != '' LIMIT 1`, cf.Name, cf.Name)
-		checkRows, err := app.engine.Store.Query(checkSQL, key)
-		if err != nil {
-			continue
+	if len(customFields) > 0 {
+		quotedCols := make([]string, len(customFields))
+		for i, cf := range customFields {
+			quotedCols[i] = `"` + cf.Name + `"`
 		}
-		hasValue := checkRows.Next()
-		checkRows.Close()
-
-		if hasValue {
-			populated = append(populated, map[string]interface{}{
-				"name":      cf.Name,
-				"jira_name": cf.JiraName,
-				"type":      cf.Type,
-			})
+		singleSQL := fmt.Sprintf(`SELECT %s FROM issues WHERE key = ? LIMIT 1`, strings.Join(quotedCols, ", "))
+		checkRows, err := app.engine.Store.ReadDB().Query(singleSQL, key)
+		if err == nil {
+			if checkRows.Next() {
+				vals := make([]interface{}, len(customFields))
+				ptrs := make([]interface{}, len(customFields))
+				for i := range vals {
+					ptrs[i] = &vals[i]
+				}
+				if checkRows.Scan(ptrs...) == nil {
+					for i, cf := range customFields {
+						if vals[i] == nil {
+							continue
+						}
+						if s, ok := vals[i].(string); ok && s == "" {
+							continue
+						}
+						if b, ok := vals[i].([]byte); ok && len(b) == 0 {
+							continue
+						}
+						populated = append(populated, map[string]interface{}{
+							"name":      cf.Name,
+							"jira_name": cf.JiraName,
+							"type":      cf.Type,
+						})
+					}
+				}
+			}
+			checkRows.Close()
 		}
 	}
 

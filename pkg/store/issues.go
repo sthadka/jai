@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -44,6 +45,7 @@ type Issue struct {
 	SubtaskKeys       string
 	SprintID          sql.NullInt64
 	SprintName        string
+	AttachmentCount   sql.NullInt64
 }
 
 // IssueLink represents a row from the issue_links table.
@@ -90,67 +92,53 @@ type IssueBundle struct {
 // A second ON CONFLICT(key) arm keeps id-less rows (no Jira id yet) idempotent.
 // INSERT ... ON CONFLICT (not INSERT OR REPLACE) preserves columns maintained
 // outside this function — notably changelog_synced_at — that REPLACE would wipe.
-func buildUpsertIssue(issue *Issue, extra map[string]interface{}) (string, []interface{}) {
-	cols := []string{
-		"id", "key", "project", "type", "summary", "description",
-		"status", "status_category", "priority",
-		"assignee", "assignee_email", "reporter",
-		"created", "updated", "resolved",
-		"labels", "components", "fix_version",
-		"parent_key", "epic_key", "story_points",
-		"synced_at",
-		"resolution", "start_date", "due_date",
-		"original_estimate", "time_spent", "remaining_estimate",
-		"subtask_keys", "sprint_id", "sprint_name",
-	}
-	var idVal any = issue.ID
-	if issue.ID == "" {
-		idVal = nil
-	}
-	var startDateVal any
-	if issue.StartDate != "" {
-		startDateVal = issue.StartDate
-	}
-	vals := []interface{}{
-		idVal, issue.Key, issue.Project, issue.Type, issue.Summary, issue.Description,
-		issue.Status, issue.StatusCategory, issue.Priority,
-		issue.Assignee, issue.AssigneeEmail, issue.Reporter,
-		issue.Created, issue.Updated, issue.Resolved,
-		issue.Labels, issue.Components, issue.FixVersion,
-		issue.ParentKey, issue.EpicKey, issue.StoryPoints,
-		time.Now().UTC().Format(time.RFC3339),
-		issue.Resolution, startDateVal, issue.DueDate,
-		issue.OriginalEstimate, issue.TimeSpent, issue.RemainingEstimate,
-		issue.SubtaskKeys, issue.SprintID, issue.SprintName,
-	}
+var baseUpsertIssueCols = []string{
+	"id", "key", "project", "type", "summary", "description",
+	"status", "status_category", "priority",
+	"assignee", "assignee_email", "reporter",
+	"created", "updated", "resolved",
+	"labels", "components", "fix_version",
+	"parent_key", "epic_key", "story_points",
+	"synced_at",
+	"resolution", "start_date", "due_date",
+	"original_estimate", "time_spent", "remaining_estimate",
+	"subtask_keys", "sprint_id", "sprint_name", "attachment_count",
+}
 
-	if len(extra) > 0 {
-		extraKeys := make([]string, 0, len(extra))
-		for k := range extra {
-			extraKeys = append(extraKeys, k)
-		}
-		sort.Strings(extraKeys)
-		for _, k := range extraKeys {
-			cols = append(cols, k)
-			vals = append(vals, extra[k])
-		}
+var upsertIssueSQLCache sync.Map // extra-column signature -> compiled INSERT ... ON CONFLICT SQL
+
+func cachedUpsertIssueSQL(extraKeys []string) string {
+	sig := ""
+	if len(extraKeys) > 0 {
+		sig = strings.Join(extraKeys, ",")
 	}
+	if v, ok := upsertIssueSQLCache.Load(sig); ok {
+		return v.(string)
+	}
+	cols := make([]string, 0, len(baseUpsertIssueCols)+len(extraKeys))
+	cols = append(cols, baseUpsertIssueCols...)
+	cols = append(cols, extraKeys...)
+
 	placeholders := make([]string, len(cols))
-	// Two SET lists: the id-conflict arm overwrites every column except id (so a
-	// moved issue's new key lands on the existing row); the key-conflict arm
-	// overwrites every column except key (idempotent re-sync of an id-less row).
 	idUpdates := make([]string, 0, len(cols))
 	keyUpdates := make([]string, 0, len(cols))
 	for i, c := range cols {
 		placeholders[i] = "?"
 		if c != "id" {
-			idUpdates = append(idUpdates, fmt.Sprintf("%s = excluded.%s", c, c))
+			if c == "attachment_count" {
+				idUpdates = append(idUpdates, "attachment_count = COALESCE(excluded.attachment_count, issues.attachment_count)")
+			} else {
+				idUpdates = append(idUpdates, c+" = excluded."+c)
+			}
 		}
 		if c != "key" {
-			keyUpdates = append(keyUpdates, fmt.Sprintf("%s = excluded.%s", c, c))
+			if c == "attachment_count" {
+				keyUpdates = append(keyUpdates, "attachment_count = COALESCE(excluded.attachment_count, issues.attachment_count)")
+			} else {
+				keyUpdates = append(keyUpdates, c+" = excluded."+c)
+			}
 		}
 	}
-
 	query := fmt.Sprintf(
 		"INSERT INTO issues (%s) VALUES (%s) "+
 			"ON CONFLICT(id) DO UPDATE SET %s "+
@@ -160,7 +148,45 @@ func buildUpsertIssue(issue *Issue, extra map[string]interface{}) (string, []int
 		strings.Join(idUpdates, ", "),
 		strings.Join(keyUpdates, ", "),
 	)
-	return query, vals
+	upsertIssueSQLCache.Store(sig, query)
+	return query
+}
+
+func buildUpsertIssue(issue *Issue, extra map[string]interface{}) (string, []interface{}) {
+	var idVal any = issue.ID
+	if issue.ID == "" {
+		idVal = nil
+	}
+	var startDateVal any
+	if issue.StartDate != "" {
+		startDateVal = issue.StartDate
+	}
+	vals := make([]interface{}, 0, len(baseUpsertIssueCols)+len(extra))
+	vals = append(vals,
+		idVal, issue.Key, issue.Project, issue.Type, issue.Summary, issue.Description,
+		issue.Status, issue.StatusCategory, issue.Priority,
+		issue.Assignee, issue.AssigneeEmail, issue.Reporter,
+		issue.Created, issue.Updated, issue.Resolved,
+		issue.Labels, issue.Components, issue.FixVersion,
+		issue.ParentKey, issue.EpicKey, issue.StoryPoints,
+		time.Now().UTC().Format(time.RFC3339),
+		issue.Resolution, startDateVal, issue.DueDate,
+		issue.OriginalEstimate, issue.TimeSpent, issue.RemainingEstimate,
+		issue.SubtaskKeys, issue.SprintID, issue.SprintName, issue.AttachmentCount,
+	)
+
+	var extraKeys []string
+	if len(extra) > 0 {
+		extraKeys = make([]string, 0, len(extra))
+		for k := range extra {
+			extraKeys = append(extraKeys, k)
+		}
+		sort.Strings(extraKeys)
+		for _, k := range extraKeys {
+			vals = append(vals, extra[k])
+		}
+	}
+	return cachedUpsertIssueSQL(extraKeys), vals
 }
 
 const upsertIssueBlobSQL = `
@@ -265,12 +291,12 @@ func (db *DB) UpsertIssueBundleTx(bundles []*IssueBundle) error {
 	}
 
 	issueStmts := make(map[string]*sql.Stmt, 4)
-	var blobStmt, commentStmt, commentsTextStmt, syncedAtStmt, delLinksStmt, insLinkStmt, delAttStmt, insAttStmt, updAttCountStmt *sql.Stmt
+	var blobStmt, commentStmt, commentsTextStmt, delLinksStmt, insLinkStmt, delAttStmt, insAttStmt *sql.Stmt
 	closeAll := func() {
 		for _, s := range issueStmts {
 			_ = s.Close()
 		}
-		for _, s := range []*sql.Stmt{blobStmt, commentStmt, commentsTextStmt, syncedAtStmt, delLinksStmt, insLinkStmt, delAttStmt, insAttStmt, updAttCountStmt} {
+		for _, s := range []*sql.Stmt{blobStmt, commentStmt, commentsTextStmt, delLinksStmt, insLinkStmt, delAttStmt, insAttStmt} {
 			if s != nil {
 				_ = s.Close()
 			}
@@ -282,12 +308,14 @@ func (db *DB) UpsertIssueBundleTx(bundles []*IssueBundle) error {
 		return err
 	}
 
-	nowComments := time.Now().UTC().Format("2006-01-02T15:04:05Z")
 	nowRFC3339 := time.Now().UTC().Format(time.RFC3339)
 
 	for _, b := range bundles {
 		if b == nil || b.Issue == nil {
 			continue
+		}
+		if b.UpdateAttachments && !b.Issue.AttachmentCount.Valid {
+			b.Issue.AttachmentCount = sql.NullInt64{Int64: int64(len(b.Attachments)), Valid: true}
 		}
 		query, vals := buildUpsertIssue(b.Issue, b.Extra)
 		stmt, ok := issueStmts[query]
@@ -303,14 +331,27 @@ func (db *DB) UpsertIssueBundleTx(bundles []*IssueBundle) error {
 		}
 
 		key := b.Issue.Key
-		if b.Issue.RawJSON != "" || b.Issue.CommentsText != "" {
+		commentsText := b.Issue.CommentsText
+		computedInGo := false
+		if b.UpdateCommentsText && len(b.Comments) > 0 && commentsText == "" {
+			var sb strings.Builder
+			for i, c := range b.Comments {
+				if i > 0 {
+					sb.WriteByte(' ')
+				}
+				sb.WriteString(c.Body)
+			}
+			commentsText = sb.String()
+			computedInGo = true
+		}
+		if b.Issue.RawJSON != "" || commentsText != "" {
 			if blobStmt == nil {
 				blobStmt, err = tx.Prepare(upsertIssueBlobSQL)
 				if err != nil {
 					return fail(err)
 				}
 			}
-			if _, err := blobStmt.Exec(key, b.Issue.RawJSON, b.Issue.CommentsText); err != nil {
+			if _, err := blobStmt.Exec(key, b.Issue.RawJSON, commentsText); err != nil {
 				return fail(fmt.Errorf("upserting issue_blobs for %s: %w", key, err))
 			}
 		}
@@ -328,7 +369,7 @@ func (db *DB) UpsertIssueBundleTx(bundles []*IssueBundle) error {
 				}
 			}
 		}
-		if b.UpdateCommentsText {
+		if b.UpdateCommentsText && !computedInGo {
 			if commentsTextStmt == nil {
 				commentsTextStmt, err = tx.Prepare(`
 					INSERT INTO issue_blobs (issue_key, comments_text)
@@ -340,15 +381,6 @@ func (db *DB) UpsertIssueBundleTx(bundles []*IssueBundle) error {
 			}
 			if _, err := commentsTextStmt.Exec(key, key); err != nil {
 				return fail(fmt.Errorf("updating comments_text for %s: %w", key, err))
-			}
-			if syncedAtStmt == nil {
-				syncedAtStmt, err = tx.Prepare(`UPDATE issues SET synced_at = ? WHERE key = ?`)
-				if err != nil {
-					return fail(err)
-				}
-			}
-			if _, err := syncedAtStmt.Exec(nowComments, key); err != nil {
-				return fail(fmt.Errorf("updating synced_at for %s: %w", key, err))
 			}
 		}
 		if b.UpdateLinks {
@@ -400,15 +432,6 @@ func (db *DB) UpsertIssueBundleTx(bundles []*IssueBundle) error {
 						return fail(fmt.Errorf("inserting attachment %d for %s: %w", a.ID, key, err))
 					}
 				}
-			}
-			if updAttCountStmt == nil {
-				updAttCountStmt, err = tx.Prepare(`UPDATE issues SET attachment_count = ? WHERE key = ?`)
-				if err != nil {
-					return fail(err)
-				}
-			}
-			if _, err := updAttCountStmt.Exec(len(b.Attachments), key); err != nil {
-				return fail(fmt.Errorf("updating attachment_count for %s: %w", key, err))
 			}
 		}
 	}

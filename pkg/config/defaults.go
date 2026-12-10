@@ -31,24 +31,28 @@ WHERE l.link_type LIKE '%lock%'
   AND l.linked_project != i.project
   AND l.linked_status NOT IN ('Done','Closed')
 ORDER BY i.project, l.linked_project`,
-	"cycle_time": `SELECT key, summary,
-  CAST(julianday(
-    (SELECT MIN(c.changed_at) FROM changelog c WHERE c.issue_key = issues.key AND c.field = 'status' AND c.to_string IN ('Done','Closed'))
-  ) - julianday(
-    (SELECT MIN(c.changed_at) FROM changelog c WHERE c.issue_key = issues.key AND c.field = 'status' AND c.to_string = 'In Progress')
-  ) AS INTEGER) as cycle_days
-FROM issues
-WHERE status IN ('Done','Closed')`,
-	"time_in_status": `SELECT c1.issue_key, c1.to_string as status,
-  CAST(julianday(COALESCE(c2.changed_at, datetime('now'))) - julianday(c1.changed_at) AS REAL) as days
-FROM changelog c1
-LEFT JOIN changelog c2 ON c1.issue_key = c2.issue_key
-  AND c2.field = 'status' AND c2.changed_at > c1.changed_at
-  AND NOT EXISTS (
-    SELECT 1 FROM changelog cx WHERE cx.issue_key = c1.issue_key
-    AND cx.field = 'status' AND cx.changed_at > c1.changed_at AND cx.changed_at < c2.changed_at
-  )
-WHERE c1.field = 'status'`,
+	"cycle_time": `WITH status_bounds AS (
+  SELECT issue_key,
+    MIN(CASE WHEN to_string = 'In Progress' THEN changed_at END) AS started_at,
+    MIN(CASE WHEN to_string IN ('Done','Closed') THEN changed_at END) AS done_at
+  FROM changelog
+  WHERE field = 'status'
+  GROUP BY issue_key
+)
+SELECT i.key, i.summary,
+  CAST(julianday(sb.done_at) - julianday(sb.started_at) AS INTEGER) AS cycle_days
+FROM issues i
+LEFT JOIN status_bounds sb ON sb.issue_key = i.key
+WHERE i.status IN ('Done','Closed')`,
+	"time_in_status": `WITH ordered AS (
+  SELECT issue_key, to_string AS status, changed_at,
+    LEAD(changed_at) OVER (PARTITION BY issue_key ORDER BY changed_at) AS next_changed_at
+  FROM changelog
+  WHERE field = 'status'
+)
+SELECT issue_key, status,
+  CAST(julianday(COALESCE(next_changed_at, datetime('now'))) - julianday(changed_at) AS REAL) AS days
+FROM ordered`,
 	"reassignment_count": `SELECT issue_key, COUNT(*) as reassignments
 FROM changelog
 WHERE field = 'assignee'

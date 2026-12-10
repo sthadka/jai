@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -153,6 +154,17 @@ func (app *CLI) updateSetFields(cmd *cobra.Command, issueKey string, result *upd
 		return err
 	}
 
+	type pendingUpdate struct {
+		fieldName  string
+		jiraID     string
+		payloadVal interface{}
+		localVal   string
+	}
+	var batch []pendingUpdate
+	resolveAccountID := func(v string) (string, error) {
+		return app.engine.Client.ResolveAccountID(cmd.Context(), v)
+	}
+
 	for _, setExpr := range updateSetValues {
 		parts := strings.SplitN(setExpr, "=", 2)
 		if len(parts) != 2 {
@@ -162,9 +174,7 @@ func (app *CLI) updateSetFields(cmd *cobra.Command, issueKey string, result *upd
 		fieldName := strings.TrimSpace(parts[0])
 		value := strings.TrimSpace(parts[1])
 
-		var jiraID string
-		var fieldType string
-		var itemType string
+		var jiraID, fieldType, itemType string
 		for id, f := range fieldMap {
 			if f.Name == fieldName {
 				jiraID = id
@@ -180,11 +190,7 @@ func (app *CLI) updateSetFields(cmd *cobra.Command, issueKey string, result *upd
 
 		var payloadVal interface{} = value
 		localVal := value
-
 		if fieldType == "array" {
-			resolveAccountID := func(v string) (string, error) {
-				return app.engine.Client.ResolveAccountID(cmd.Context(), v)
-			}
 			items := fieldwrap.ParseArrayInput(value)
 			wrapped, wrapErr := fieldwrap.WrapArrayItems(jiraID, itemType, items, resolveAccountID)
 			if wrapErr != nil {
@@ -195,9 +201,6 @@ func (app *CLI) updateSetFields(cmd *cobra.Command, issueKey string, result *upd
 			j, _ := json.Marshal(items)
 			localVal = string(j)
 		} else {
-			resolveAccountID := func(v string) (string, error) {
-				return app.engine.Client.ResolveAccountID(cmd.Context(), v)
-			}
 			if wrapped, ok, wrapErr := fieldwrap.WrapScalarFieldValue(jiraID, value, resolveAccountID); ok {
 				if wrapErr != nil {
 					result.FieldsFailed = append(result.FieldsFailed, fmt.Sprintf("%s (%v)", fieldName, wrapErr))
@@ -208,31 +211,74 @@ func (app *CLI) updateSetFields(cmd *cobra.Command, issueKey string, result *upd
 				payloadVal = jira.MarkdownToADF(value)
 			}
 		}
-
-		if updateQueue {
-			payload, _ := json.Marshal(map[string]interface{}{"field": jiraID, "value": payloadVal})
-			if err := app.engine.Store.InsertPendingChange(issueKey, "set_field", string(payload)); err != nil {
-				result.FieldsFailed = append(result.FieldsFailed, fmt.Sprintf("%s (%v)", fieldName, err))
-				continue
-			}
-		} else {
-			if err := app.engine.Client.UpdateField(cmd.Context(), issueKey, jiraID, payloadVal); err != nil {
-				result.FieldsFailed = append(result.FieldsFailed, fmt.Sprintf("%s (%v)", fieldName, err))
-				continue
-			}
-		}
-
-		_, err := app.engine.Store.Exec(
-			fmt.Sprintf("UPDATE issues SET %s = ?, synced_at = datetime('now') WHERE key = ?", fieldName),
-			localVal, issueKey,
-		)
-		if err != nil {
-			fmt.Fprintf(cmd.ErrOrStderr(), "warning: local update failed for %s: %v\n", fieldName, err)
-		}
-
-		result.FieldsSet++
+		batch = append(batch, pendingUpdate{fieldName: fieldName, jiraID: jiraID, payloadVal: payloadVal, localVal: localVal})
 	}
 
+	if len(batch) == 0 {
+		return nil
+	}
+
+	var succeeded []pendingUpdate
+	if updateQueue {
+		for _, u := range batch {
+			payload, _ := json.Marshal(map[string]interface{}{"field": u.jiraID, "value": u.payloadVal})
+			if err := app.engine.Store.InsertPendingChange(issueKey, "set_field", string(payload)); err != nil {
+				result.FieldsFailed = append(result.FieldsFailed, fmt.Sprintf("%s (%v)", u.fieldName, err))
+				continue
+			}
+			succeeded = append(succeeded, u)
+		}
+	} else if len(batch) > 1 {
+		type multiFieldUpdater interface {
+			UpdateFields(ctx context.Context, issueKey string, fields map[string]interface{}) error
+		}
+		if mu, ok := app.engine.Client.(multiFieldUpdater); ok {
+			fieldsPayload := make(map[string]interface{}, len(batch))
+			for _, u := range batch {
+				fieldsPayload[u.jiraID] = u.payloadVal
+			}
+			if err := mu.UpdateFields(cmd.Context(), issueKey, fieldsPayload); err != nil {
+				for _, u := range batch {
+					result.FieldsFailed = append(result.FieldsFailed, fmt.Sprintf("%s (%v)", u.fieldName, err))
+				}
+			} else {
+				succeeded = batch
+			}
+		} else {
+			for _, u := range batch {
+				if err := app.engine.Client.UpdateField(cmd.Context(), issueKey, u.jiraID, u.payloadVal); err != nil {
+					result.FieldsFailed = append(result.FieldsFailed, fmt.Sprintf("%s (%v)", u.fieldName, err))
+				} else {
+					succeeded = append(succeeded, u)
+				}
+			}
+		}
+	} else {
+		u := batch[0]
+		if err := app.engine.Client.UpdateField(cmd.Context(), issueKey, u.jiraID, u.payloadVal); err != nil {
+			result.FieldsFailed = append(result.FieldsFailed, fmt.Sprintf("%s (%v)", u.fieldName, err))
+		} else {
+			succeeded = batch
+		}
+	}
+
+	if len(succeeded) > 0 {
+		setClauses := make([]string, 0, len(succeeded)+1)
+		args := make([]interface{}, 0, len(succeeded)+1)
+		for _, u := range succeeded {
+			setClauses = append(setClauses, fmt.Sprintf("%s = ?", u.fieldName))
+			args = append(args, u.localVal)
+		}
+		setClauses = append(setClauses, "synced_at = datetime('now')")
+		args = append(args, issueKey)
+		if _, err := app.engine.Store.Exec(
+			"UPDATE issues SET "+strings.Join(setClauses, ", ")+" WHERE key = ?",
+			args...,
+		); err != nil {
+			fmt.Fprintf(cmd.ErrOrStderr(), "warning: local update failed: %v\n", err)
+		}
+		result.FieldsSet += len(succeeded)
+	}
 	return nil
 }
 

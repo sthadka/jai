@@ -37,6 +37,14 @@ func (c *Client) UpdateField(ctx context.Context, issueKey, fieldID string, valu
 	return c.put(ctx, fmt.Sprintf("/rest/api/3/issue/%s", issueKey), payload)
 }
 
+// UpdateFields updates multiple fields on a Jira issue in a single PUT request.
+func (c *Client) UpdateFields(ctx context.Context, issueKey string, fields map[string]interface{}) error {
+	payload := map[string]interface{}{
+		"fields": fields,
+	}
+	return c.put(ctx, fmt.Sprintf("/rest/api/3/issue/%s", issueKey), payload)
+}
+
 // UpdateFieldOp performs an add or remove operation on an array field using Jira's update API.
 // value may be a bare string (e.g. a label) or an object (e.g. {"name": "..."} for
 // components/fixVersions), depending on what the target field requires.

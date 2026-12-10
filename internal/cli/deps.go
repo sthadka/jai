@@ -206,74 +206,101 @@ type depsTreeLink struct {
 	Target    depsTreeNode `json:"target"`
 }
 
-// buildDepsTree recursively builds a dependency tree.
+// buildDepsTree loads the dependency subgraph up to depth in a single recursive
+// CTE (excluding issue_blobs) and assembles the tree in memory with cycle detection.
 func (app *CLI) buildDepsTree(issueKey string, depth int, visited map[string]bool) depsTreeNode {
-	if visited[issueKey] {
-		return depsTreeNode{Key: issueKey, Summary: "(circular)", Status: "", Links: nil}
+	type edge struct {
+		src, linkType, direction, dst, linkedSummary, linkedStatus, linkedProject string
 	}
-	visited[issueKey] = true
-
-	issue, _ := app.engine.Store.GetIssue(issueKey)
-	node := depsTreeNode{Key: issueKey}
-	if issue != nil {
-		if s, ok := issue["summary"].(string); ok {
-			node.Summary = s
-		}
-		if st, ok := issue["status"].(string); ok {
-			node.Status = st
-		}
-		if p, ok := issue["project"].(string); ok {
-			node.Project = p
-		}
+	type issueMeta struct {
+		summary, status, project string
 	}
 
-	if depth <= 0 {
+	edgesBySrc := make(map[string][]edge)
+	metaByKey := make(map[string]issueMeta)
+
+	// Fetch root metadata without joining issue_blobs.
+	var rootSum, rootStat, rootProj string
+	if err := app.engine.Store.ReadDB().QueryRow(
+		`SELECT COALESCE(summary,''), COALESCE(status,''), COALESCE(project,'') FROM issues WHERE key = ?`,
+		issueKey,
+	).Scan(&rootSum, &rootStat, &rootProj); err == nil {
+		metaByKey[issueKey] = issueMeta{summary: rootSum, status: rootStat, project: rootProj}
+	}
+
+	if depth > 0 {
+		cteSQL := `
+			WITH RECURSIVE dep_walk(src, link_type, direction, dst, linked_summary, linked_status, linked_project, lvl, path) AS (
+				SELECT l.issue_key, l.link_type, l.direction, l.linked_key,
+				       COALESCE(l.linked_summary,''), COALESCE(l.linked_status,''), COALESCE(l.linked_project,''),
+				       1, ',' || l.issue_key || ',' || l.linked_key || ','
+				FROM issue_links l
+				WHERE l.issue_key = ?
+				UNION ALL
+				SELECT l.issue_key, l.link_type, l.direction, l.linked_key,
+				       COALESCE(l.linked_summary,''), COALESCE(l.linked_status,''), COALESCE(l.linked_project,''),
+				       w.lvl + 1, w.path || l.linked_key || ','
+				FROM issue_links l
+				JOIN dep_walk w ON l.issue_key = w.dst
+				WHERE w.lvl < ?
+				  AND instr(w.path, ',' || l.linked_key || ',') = 0
+			)
+			SELECT DISTINCT w.src, w.link_type, w.direction, w.dst,
+			       w.linked_summary, w.linked_status, w.linked_project,
+			       COALESCE(i.summary,''), COALESCE(i.status,''), COALESCE(i.project,'')
+			FROM dep_walk w
+			LEFT JOIN issues i ON i.key = w.dst`
+		if rows, err := app.engine.Store.ReadDB().Query(cteSQL, issueKey, depth); err == nil {
+			for rows.Next() {
+				var e edge
+				var iSum, iStat, iProj string
+				if err := rows.Scan(&e.src, &e.linkType, &e.direction, &e.dst, &e.linkedSummary, &e.linkedStatus, &e.linkedProject, &iSum, &iStat, &iProj); err != nil {
+					continue
+				}
+				edgesBySrc[e.src] = append(edgesBySrc[e.src], e)
+				if iSum != "" || iStat != "" || iProj != "" {
+					metaByKey[e.dst] = issueMeta{summary: iSum, status: iStat, project: iProj}
+				}
+			}
+			rows.Close()
+		}
+	}
+
+	var assemble func(key string, rem int) depsTreeNode
+	assemble = func(key string, rem int) depsTreeNode {
+		if visited[key] {
+			return depsTreeNode{Key: key, Summary: "(circular)"}
+		}
+		visited[key] = true
+		m := metaByKey[key]
+		node := depsTreeNode{Key: key, Summary: m.summary, Status: m.status, Project: m.project}
+		if rem <= 0 {
+			return node
+		}
+		for _, e := range edgesBySrc[key] {
+			child := assemble(e.dst, rem-1)
+			if child.Summary == "" {
+				child.Summary = e.linkedSummary
+			}
+			if child.Status == "" {
+				child.Status = e.linkedStatus
+			}
+			if child.Project == "" {
+				child.Project = e.linkedProject
+			}
+			dirSymbol := "→"
+			if e.direction == "inward" {
+				dirSymbol = "←"
+			}
+			node.Links = append(node.Links, depsTreeLink{
+				Type:      e.linkType,
+				Direction: dirSymbol,
+				Target:    child,
+			})
+		}
 		return node
 	}
-
-	// Fetch links.
-	query := `
-		SELECT link_type, direction, linked_key, linked_summary, linked_status, linked_project
-		FROM issue_links
-		WHERE issue_key = ?
-	`
-	rows, err := app.engine.Store.Query(query, issueKey)
-	if err != nil {
-		return node
-	}
-	defer rows.Close()
-
-	for rows.Next() {
-		var linkType, direction, linkedKey, linkedSummary, linkedStatus, linkedProject string
-		if err := rows.Scan(&linkType, &direction, &linkedKey, &linkedSummary, &linkedStatus, &linkedProject); err != nil {
-			continue
-		}
-
-		// Build child node recursively.
-		childNode := app.buildDepsTree(linkedKey, depth-1, visited)
-		if childNode.Summary == "" {
-			childNode.Summary = linkedSummary
-		}
-		if childNode.Status == "" {
-			childNode.Status = linkedStatus
-		}
-		if childNode.Project == "" {
-			childNode.Project = linkedProject
-		}
-
-		dirSymbol := "→"
-		if direction == "inward" {
-			dirSymbol = "←"
-		}
-
-		node.Links = append(node.Links, depsTreeLink{
-			Type:      linkType,
-			Direction: dirSymbol,
-			Target:    childNode,
-		})
-	}
-
-	return node
+	return assemble(issueKey, depth)
 }
 
 // printDepsTree prints the dependency tree in human-readable format.

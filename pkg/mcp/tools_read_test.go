@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/mark3labs/mcp-go/mcp"
+	"github.com/sthadka/jai/v7/pkg/jira"
 	db "github.com/sthadka/jai/v7/pkg/store"
 )
 
@@ -171,24 +172,25 @@ func TestHandleQueryLimit(t *testing.T) {
 // markdown (preserving URLs) rather than return null.
 func TestJQLIssueToRow_DescriptionPreservesLinks(t *testing.T) {
 	const docURL = "https://docs.google.com/document/d/1gXyX/edit"
-	issue := map[string]interface{}{
-		"key": "ROX-36990",
-		"fields": map[string]interface{}{
-			"summary": "Project with linked doc",
-			"description": map[string]interface{}{
-				"type":    "doc",
-				"version": 1,
-				"content": []interface{}{
-					map[string]interface{}{
-						"type": "paragraph",
-						"content": []interface{}{
-							map[string]interface{}{"type": "inlineCard", "attrs": map[string]interface{}{"url": docURL}},
-						},
+	fieldsRaw, err := json.Marshal(map[string]interface{}{
+		"summary": "Project with linked doc",
+		"description": map[string]interface{}{
+			"type":    "doc",
+			"version": 1,
+			"content": []interface{}{
+				map[string]interface{}{
+					"type": "paragraph",
+					"content": []interface{}{
+						map[string]interface{}{"type": "inlineCard", "attrs": map[string]interface{}{"url": docURL}},
 					},
 				},
 			},
 		},
+	})
+	if err != nil {
+		t.Fatalf("marshal fields: %v", err)
 	}
+	issue := &jira.Issue{Key: "ROX-36990", Fields: fieldsRaw}
 
 	row, err := jqlIssueToRow(issue, []string{"key", "description"})
 	if err != nil {

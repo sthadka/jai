@@ -199,3 +199,37 @@ func TestMigration28IndexesAndUsers(t *testing.T) {
 		t.Errorf("users count after v28 migration = %d, want 0 (must not scan issue_blobs)", userCnt)
 	}
 }
+
+func TestUpsertIssueBundleTx_PreservesFTSAndAttachmentCount(t *testing.T) {
+	db := openTestDB(t)
+	b := &IssueBundle{
+		Issue: &Issue{
+			ID: "777", Key: "FTS-1", Project: "FTS",
+			Summary: "AlphaSummaryToken", Description: "BetaDescToken",
+			Labels: `["GammaLabelToken"]`, RawJSON: `{"key":"FTS-1"}`,
+		},
+		Comments: []*Comment{
+			{ID: "c1", IssueKey: "FTS-1", Body: "DeltaCommentToken"},
+			{ID: "c2", IssueKey: "FTS-1", Body: "EpsilonCommentToken"},
+		},
+		UpdateCommentsText: true,
+		Attachments: []*Attachment{
+			{ID: 1, IssueKey: "FTS-1", Filename: "a.txt"},
+			{ID: 2, IssueKey: "FTS-1", Filename: "b.txt"},
+		},
+		UpdateAttachments: true,
+	}
+	if err := db.UpsertIssueBundleTx([]*IssueBundle{b}); err != nil {
+		t.Fatalf("UpsertIssueBundleTx: %v", err)
+	}
+	for _, tok := range []string{"AlphaSummaryToken", "BetaDescToken", "GammaLabelToken", "DeltaCommentToken", "EpsilonCommentToken"} {
+		var key string
+		if err := db.ReadDB().QueryRow(`SELECT key FROM issues_fts WHERE issues_fts MATCH ?`, tok).Scan(&key); err != nil || key != "FTS-1" {
+			t.Errorf("FTS5 match %q = (%q, %v), want (FTS-1, nil)", tok, key, err)
+		}
+	}
+	var attCount int
+	if err := db.ReadDB().QueryRow(`SELECT attachment_count FROM issues WHERE key = 'FTS-1'`).Scan(&attCount); err != nil || attCount != 2 {
+		t.Errorf("attachment_count = (%d, %v), want (2, nil)", attCount, err)
+	}
+}

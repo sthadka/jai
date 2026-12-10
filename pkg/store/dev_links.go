@@ -57,9 +57,51 @@ func (db *DB) UpsertDevLinksBatch(ctx context.Context, items []DevLinksBatchItem
 		return fmt.Errorf("begin dev_links batch tx: %w", err)
 	}
 	defer tx.Rollback()
+
+	delStmt, err := tx.PrepareContext(ctx, `DELETE FROM dev_links WHERE issue_key = ?`)
+	if err != nil {
+		return fmt.Errorf("prepare dev_links delete: %w", err)
+	}
+	defer delStmt.Close()
+
+	insStmt, err := tx.PrepareContext(ctx,
+		`INSERT INTO dev_links (issue_key, type, url, title, status, repo, author, created, synced_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+	)
+	if err != nil {
+		return fmt.Errorf("prepare dev_links insert: %w", err)
+	}
+	defer insStmt.Close()
+
+	updStmt, err := tx.PrepareContext(ctx, `UPDATE issues SET pr_count = ?, has_open_pr = ?, branch_name = ? WHERE key = ?`)
+	if err != nil {
+		return fmt.Errorf("prepare dev_links issue update: %w", err)
+	}
+	defer updStmt.Close()
+
+	now := time.Now().UTC().Format(time.RFC3339)
 	for _, item := range items {
-		if err := UpsertDevLinksTx(tx, item.IssueKey, item.Links); err != nil {
-			return fmt.Errorf("upsert dev_links for %s: %w", item.IssueKey, err)
+		if _, err := delStmt.ExecContext(ctx, item.IssueKey); err != nil {
+			return fmt.Errorf("delete dev_links for %s: %w", item.IssueKey, err)
+		}
+		prCount, hasOpenPR := 0, 0
+		branchName := ""
+		for _, link := range item.Links {
+			if _, err := insStmt.ExecContext(ctx, link.IssueKey, link.Type, link.URL, link.Title, link.Status, link.Repo, link.Author, link.Created, now); err != nil {
+				return fmt.Errorf("insert dev_link for %s: %w", item.IssueKey, err)
+			}
+			if link.Type == "pullrequest" {
+				prCount++
+				if link.Status == "OPEN" {
+					hasOpenPR = 1
+				}
+			}
+			if link.Type == "branch" && branchName == "" {
+				branchName = link.Title
+			}
+		}
+		if _, err := updStmt.ExecContext(ctx, prCount, hasOpenPR, branchName, item.IssueKey); err != nil {
+			return fmt.Errorf("update issue dev_links for %s: %w", item.IssueKey, err)
 		}
 	}
 	if err := tx.Commit(); err != nil {
