@@ -121,18 +121,27 @@ func (wipProvider) Compute(s *Service, q Query) (*Result, error) {
 // snapshotWIP counts currently-open issues whose current status maps to a wip_stage, from
 // the live issues snapshot (the reconciliation target).
 func (s *Service) snapshotWIP(projects []string) (int, error) {
-	issues, err := s.loadIssues(projects)
+	q := `SELECT COALESCE(status, ''), COALESCE(status_category, ''), COUNT(*) FROM issues WHERE 1=1`
+	args, where := projectFilter(projects, "project")
+	q += where + ` GROUP BY 1, 2`
+	rows, err := s.db.ReadDB().Query(q, args...)
 	if err != nil {
 		return 0, err
 	}
+	defer rows.Close()
 	n := 0
-	for _, it := range issues {
-		stage := s.pol.StageFor("", it.status, it.category).Stage
+	for rows.Next() {
+		var status, cat string
+		var cnt int
+		if err := rows.Scan(&status, &cat, &cnt); err != nil {
+			return 0, err
+		}
+		stage := s.pol.StageFor("", status, cat).Stage
 		if s.pol.IsWIPStage(stage) {
-			n++
+			n += cnt
 		}
 	}
-	return n, nil
+	return n, rows.Err()
 }
 
 // stageDwellProvider distributes time-in-stage across status intervals. The distribution is

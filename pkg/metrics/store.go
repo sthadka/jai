@@ -140,40 +140,6 @@ func (s *Store) ActiveGeneration() (*GenerationMeta, error) {
 	return meta, nil
 }
 
-func (s *Store) generation(gen int64) (*GenerationMeta, error) {
-	var (
-		fingerprint string
-		scope       sql.NullString
-		builtAt     string
-		watermark   sql.NullString
-		issueCount  int
-	)
-	err := s.db.ReadDB().QueryRow(
-		`SELECT fingerprint, scope, built_at, source_watermark, issue_count
-		   FROM metrics_generation WHERE generation = ?`, gen,
-	).Scan(&fingerprint, &scope, &builtAt, &watermark, &issueCount)
-	if err != nil {
-		if err == sql.ErrNoRows {
-			return nil, nil
-		}
-		return nil, err
-	}
-	meta := &GenerationMeta{
-		Generation:  gen,
-		Fingerprint: fingerprint,
-		BuiltAt:     parseDBTime(builtAt),
-		IssueCount:  issueCount,
-	}
-	if scope.Valid && strings.TrimSpace(scope.String) != "" {
-		meta.Scope = strings.Split(scope.String, ",")
-	}
-	if watermark.Valid && strings.TrimSpace(watermark.String) != "" {
-		t := parseDBTime(watermark.String)
-		meta.SourceWatermark = &t
-	}
-	return meta, nil
-}
-
 // FlowRows returns the active generation's flow facts, optionally scoped to projects
 // (empty = all). Results are ordered by (project, issue_key) for deterministic output.
 func (s *Store) FlowRows(projects []string) ([]FlowRow, error) {

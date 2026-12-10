@@ -315,9 +315,8 @@ func (w *Whitelist) parts(raw QueryParams) (queryParts, error) {
 	// applies to the cohort's time basis: completion time for delivered/resolved,
 	// but CREATION time for the open cohort (open issues have resolved IS NULL, so a
 	// resolved-based window would wipe them) and for the catch-all cohort.
-	// The fact timestamp columns scan as VARCHAR under sqlite_all_varchar, so the
-	// window bound is TRY_CAST to TIMESTAMP before the DATE comparison (a bare
-	// VARCHAR >= DATE would be a binder error).
+	// The fact timestamp columns are stored as UTC RFC3339 strings, so ISO-8601
+	// string comparisons push down cleanly into SQLite without TRY_CAST.
 	dateCol := "f.resolved"
 	if p.Cohort == "open" || p.Cohort == "all" {
 		dateCol = "f.created"
