@@ -3,6 +3,7 @@ package metrics
 import (
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -78,28 +79,60 @@ func (cfdProvider) Compute(s *Service, q Query) (*Result, error) {
 		return nil, err
 	}
 	asOf := s.asOf(q)
-	ix := NewIntervalIndex(intervals)
 	r.Cohort = "cumulative flow (all stages; consistent population grows as issues are created)"
 	r.Counts = map[string]int{}
 
 	from, to := seriesRange(q, asOf, intervals)
-	population := map[string]bool{}
-	for _, day := range DailySamples(from, to) {
-		dayKey := DayKey(day)
-		total := 0
-		for _, key := range ix.Keys() {
-			stage, covered := ix.StageAt(key, day)
-			if !covered {
-				continue // not yet created on this day
+	days := DailySamples(from, to)
+	population := make(map[string]struct{})
+	diffByStage := make(map[string][]int)
+	if len(days) > 0 {
+		for _, iv := range intervals {
+			lo := sort.Search(len(days), func(i int) bool { return !days[i].Before(iv.EnteredAt) })
+			if lo >= len(days) {
+				continue
 			}
-			r.Counts[CFDKey(dayKey, stage)]++
-			population[key] = true
-			total++
+			hi := len(days)
+			if iv.ExitedAt != nil {
+				hi = sort.Search(len(days), func(i int) bool { return !days[i].Before(*iv.ExitedAt) })
+			}
+			if lo >= hi {
+				continue
+			}
+			stage := strings.TrimSpace(iv.Stage)
+			if stage == "" {
+				stage = StageUnknown
+			}
+			d := diffByStage[stage]
+			if d == nil {
+				d = make([]int, len(days)+1)
+				diffByStage[stage] = d
+			}
+			d[lo]++
+			d[hi]--
+			population[iv.IssueKey] = struct{}{}
 		}
-		r.Series = append(r.Series, PeriodPoint{Period: dayKey, Count: total})
+		dayKeys := make([]string, len(days))
+		for i, day := range days {
+			dayKeys[i] = DayKey(day)
+		}
+		totals := make([]int, len(days))
+		for stage, d := range diffByStage {
+			acc := 0
+			for i := range days {
+				acc += d[i]
+				if acc > 0 {
+					r.Counts[CFDKey(dayKeys[i], stage)] = acc
+					totals[i] += acc
+				}
+			}
+		}
+		r.Series = make([]PeriodPoint, len(days))
+		for i, dk := range dayKeys {
+			r.Series[i] = PeriodPoint{Period: dk, Count: totals[i]}
+		}
 	}
 	r.Eligible = len(population)
-
 	r.Policies["cfd_key_format"] = "YYYY-MM-DD" + cfdSep + "stage"
 	r.Policies["cfd_population"] = "all in-scope issues with reconstructed status history; population grows as issues are created (documented scope change); done is cumulative"
 	r.warn("CFD shows flow patterns across all stages; it does NOT recover the cycle/lead-time distribution — use cycle_time/lead_time for percentiles")
@@ -173,11 +206,6 @@ func (flowOccupancyProvider) Compute(s *Service, q Query) (*Result, error) {
 	if err != nil {
 		return nil, err
 	}
-	intervals, err := s.store.Intervals(q.Projects, statusField)
-	if err != nil {
-		return nil, err
-	}
-	ix := NewIntervalIndex(intervals)
 
 	r := s.newResult(q)
 	if err := s.attachBuild(r); err != nil {
@@ -189,12 +217,25 @@ func (flowOccupancyProvider) Compute(s *Service, q Query) (*Result, error) {
 	r.exclude("not completed", notCompleted)
 	r.exclude("non-delivery resolution", nonDelivery)
 
-	var occ []float64
+	occ := make([]float64, 0, len(delivered))
 	var undefinedLead, clamped int
+	var ix *IntervalIndex
 	for _, fr := range delivered {
 		if fr.Created == nil || fr.Resolved == nil || !fr.Resolved.After(*fr.Created) {
 			undefinedLead++
 			continue
+		}
+		if fr.FlowOccupancy != nil {
+			occ = append(occ, *fr.FlowOccupancy)
+			r.Eligible++
+			continue
+		}
+		if ix == nil {
+			intervals, err := s.store.Intervals(q.Projects, statusField)
+			if err != nil {
+				return nil, err
+			}
+			ix = NewIntervalIndex(intervals)
 		}
 		total := fr.Resolved.Sub(*fr.Created).Seconds()
 		active := activeSeconds(ix, fr.IssueKey, *fr.Created, *fr.Resolved, s.pol)
