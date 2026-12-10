@@ -137,9 +137,28 @@ func TestInjectedFieldMapCannotDisableEntity(t *testing.T) {
 		FieldMap:   FieldMap{"team": {Column: "team", Kind: KindString, Entity: false}},
 		IDResolver: resolveID,
 	})
-	wantFragments(t, r.SQL, "lower(COALESCE(team,'')) NOT IN ('', lower('ACS Docs'))")
+	wantFragments(t, r.SQL, "(team IS NOT NULL AND team != '' AND lower(team) != lower('ACS Docs'))")
 	if strings.Contains(r.SQL, guid) {
 		t.Errorf("SQL leaked raw GUID %q: %s", guid, r.SQL)
+	}
+}
+
+func TestResolveIDMemoization(t *testing.T) {
+	const guid = "ec74d716-af36-4b3c-950f-f79213d08f71-1819"
+	calls := 0
+	resolveID := func(field, id string) (string, bool, error) {
+		calls++
+		if id == guid {
+			return "ACS Docs", true, nil
+		}
+		return "", false, nil
+	}
+	q := mustParse(t, "Team = "+guid+" OR Team != "+guid)
+	if _, err := Resolve(q, ResolveOptions{ResolveID: resolveID}); err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	if calls != 1 {
+		t.Fatalf("ResolveID called %d times for duplicate GUID, want 1 (memoized)", calls)
 	}
 }
 

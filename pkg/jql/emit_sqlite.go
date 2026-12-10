@@ -1,6 +1,9 @@
 package jql
 
-import "fmt"
+import (
+	"fmt"
+	"strings"
+)
 
 // sqliteEmitter produces the SQLite leaf spellings used by the `jai query` CLI.
 // SQLite runs directly against jai.db, so the table is the unqualified `issues`.
@@ -45,6 +48,19 @@ func (sqliteEmitter) textContains(col, pat string, negate bool) string {
 // json_each.
 func (sqliteEmitter) arrayContains(col, val string) string {
 	return fmt.Sprintf("EXISTS (SELECT 1 FROM json_each(%s) WHERE value = %s)", col, quote(val))
+}
+
+// arrayContainsAny tests membership against a list of values in a single
+// json_each pass over col.
+func (sqliteEmitter) arrayContainsAny(col string, vals []string) string {
+	if len(vals) == 1 {
+		return fmt.Sprintf("EXISTS (SELECT 1 FROM json_each(%s) WHERE value = %s)", col, quote(vals[0]))
+	}
+	quoted := make([]string, len(vals))
+	for i, v := range vals {
+		quoted[i] = quote(v)
+	}
+	return fmt.Sprintf("EXISTS (SELECT 1 FROM json_each(%s) WHERE value IN (%s))", col, strings.Join(quoted, ","))
 }
 
 // priorityRankExpr orders the priority column by the synced Jira rank from the

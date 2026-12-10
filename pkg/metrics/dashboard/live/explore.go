@@ -573,6 +573,22 @@ func (s *Server) makeIDResolver(fm jql.FieldMap) jql.IDResolver {
 		if fd, ok := fm[strings.ToLower(field)]; ok && fd.Column != "" {
 			col = fd.Column
 		}
+		// Fast path 1: indexed users table.
+		if uRows, uErr := s.engine.Query("SELECT display_name FROM jai.users WHERE account_id = " + sqlLiteral(id) + " LIMIT 1"); uErr == nil && len(uRows) == 1 {
+			if name := strValue(uRows[0]["display_name"]); name != "" {
+				return name, true, nil
+			}
+		}
+		// Fast path 2: indexed changelog lookup.
+		if cRows, cErr := s.engine.Query(fmt.Sprintf(
+			"SELECT DISTINCT to_string FROM jai.changelog WHERE field = %s AND to_value = %s AND to_string IS NOT NULL AND to_string <> '' LIMIT 2",
+			sqlLiteral(col), sqlLiteral(id),
+		)); cErr == nil && len(cRows) == 1 {
+			if name := strValue(cRows[0]["to_string"]); name != "" {
+				return name, true, nil
+			}
+		}
+		// Last-resort fallback: raw_json containment probe.
 		q := fmt.Sprintf(
 			"SELECT DISTINCT i.%s FROM jai.issues i JOIN jai.issue_blobs b ON b.issue_key = i.key WHERE b.raw_json LIKE '%%'||%s||'%%' AND i.%s IS NOT NULL AND i.%s <> '' LIMIT 2",
 			col, sqlLiteral(id), col, col,

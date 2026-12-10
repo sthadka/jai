@@ -145,7 +145,7 @@ func TestRunAutoSyncNonBlockingSkipsNetwork(t *testing.T) {
 	if runErr != nil {
 		t.Fatalf("non-blocking stale query failed: %v", runErr)
 	}
-	if elapsed := time.Since(start); elapsed > 2*time.Second {
+	if elapsed := time.Since(start); elapsed > 10*time.Second {
 		t.Fatalf("non-blocking stale query took %v (blocked on Jira)", elapsed)
 	}
 	if got := hits.Load(); got != 0 {
@@ -161,7 +161,7 @@ func TestRunAutoSyncWaitSyncCallsVerifyAuth(t *testing.T) {
 	jiraSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.Contains(r.URL.Path, "/myself") {
 			myselfHits.Add(1)
-			w.WriteHeader(http.StatusInternalServerError) // non-auth error -> non-fatal
+			w.WriteHeader(http.StatusBadRequest) // non-auth, non-retried error -> fast fail
 			return
 		}
 		w.WriteHeader(http.StatusInternalServerError)

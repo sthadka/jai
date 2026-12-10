@@ -123,8 +123,10 @@ type emitter interface {
 	// the synced Jira rank (priorities table) instead of alphabetically,
 	// matching real JQL ORDER BY priority semantics.
 	priorityRankExpr(col string) string
-	// arrayContains renders a JSON-array membership test.
+	// arrayContains renders a JSON-array membership test for a single value.
 	arrayContains(col, val string) string
+	// arrayContainsAny renders a JSON-array membership test for one or more values.
+	arrayContainsAny(col string, vals []string) string
 }
 
 // emit turns a [*ResolvedQuery] into dialect-specific SQL. It is the shared
@@ -405,13 +407,13 @@ func (cp *compiler) compare(c *ResolvedClause) (string, error) {
 // arrayIn compiles IN / NOT IN over a JSON-array column as an OR of containment
 // tests.
 func (cp *compiler) arrayIn(col string, values []ResolvedValue, negate bool) string {
-	parts := make([]string, len(values))
+	vals := make([]string, len(values))
 	for i, v := range values {
-		parts[i] = cp.e.arrayContains(col, v.Str)
+		vals[i] = v.Str
 	}
-	expr := "(" + strings.Join(parts, " OR ") + ")"
+	expr := cp.e.arrayContainsAny(col, vals)
 	if negate {
-		return "NOT " + expr
+		return "NOT (" + expr + ")"
 	}
 	return expr
 }
@@ -463,7 +465,7 @@ func ciEq(col string, v ResolvedValue) string {
 // ciNeq renders a case-insensitive `!=` test for a textual column that still
 // excludes EMPTY: lower(COALESCE(col,”)) NOT IN (”, lower(literal)).
 func ciNeq(col string, v ResolvedValue) string {
-	return "lower(COALESCE(" + col + ",'')) NOT IN ('', lower(" + scalarLiteral(v) + "))"
+	return "(" + col + " IS NOT NULL AND " + col + " != '' AND lower(" + col + ") != lower(" + scalarLiteral(v) + "))"
 }
 
 // ciIn renders a case-insensitive IN test for a textual column:
@@ -475,7 +477,7 @@ func ciIn(col string, values []ResolvedValue) string {
 // ciNotIn renders a case-insensitive NOT IN test for a textual column that still
 // excludes EMPTY: lower(COALESCE(col,”)) NOT IN (”, lower(l1), ...).
 func ciNotIn(col string, values []ResolvedValue) string {
-	return "lower(COALESCE(" + col + ",'')) NOT IN ('', " + loweredLiteralList(values) + ")"
+	return "(" + col + " IS NOT NULL AND " + col + " != '' AND lower(" + col + ") NOT IN (" + loweredLiteralList(values) + "))"
 }
 
 // loweredLiteralList renders a comma-joined list of lower()-wrapped scalar
@@ -499,7 +501,7 @@ func keyEq(col string, v ResolvedValue) string {
 }
 
 func keyNeq(col string, v ResolvedValue) string {
-	return "COALESCE(" + col + ",'') NOT IN ('', UPPER(" + scalarLiteral(v) + "))"
+	return "(" + col + " IS NOT NULL AND " + col + " != '' AND " + col + " != UPPER(" + scalarLiteral(v) + "))"
 }
 
 func keyIn(col string, values []ResolvedValue) string {
@@ -507,7 +509,7 @@ func keyIn(col string, values []ResolvedValue) string {
 }
 
 func keyNotIn(col string, values []ResolvedValue) string {
-	return "COALESCE(" + col + ",'') NOT IN ('', " + upperedLiteralList(values) + ")"
+	return "(" + col + " IS NOT NULL AND " + col + " != '' AND " + col + " NOT IN (" + upperedLiteralList(values) + "))"
 }
 
 func upperedLiteralList(values []ResolvedValue) string {

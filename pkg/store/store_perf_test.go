@@ -112,3 +112,21 @@ func TestGetIssuesSummaryByIDs_MatchesGetIssueSummaryCustomFields(t *testing.T) 
 		t.Error("custom_fields raw JSON key must be stripped")
 	}
 }
+
+func TestUsersUpsertBatchAndLookup(t *testing.T) {
+	db := openTestDB(t)
+	users := []User{
+		{AccountID: "acc-1", DisplayName: "Alice Smith", Email: "alice@example.com"},
+		{AccountID: "acc-2", DisplayName: "Bob Jones"},
+	}
+	if err := db.UpsertUsersBatch(t.Context(), users); err != nil {
+		t.Fatalf("UpsertUsersBatch: %v", err)
+	}
+	name, ok, err := db.GetUserDisplayName("acc-1")
+	if err != nil || !ok || name != "Alice Smith" {
+		t.Fatalf("GetUserDisplayName(acc-1) = (%q, %v, %v), want (Alice Smith, true, nil)", name, ok, err)
+	}
+	if _, ok, err := db.GetUserDisplayName("missing"); err != nil || ok {
+		t.Fatalf("GetUserDisplayName(missing) = (_, %v, %v), want (_, false, nil)", ok, err)
+	}
+}

@@ -1,6 +1,9 @@
 package jql
 
-import "fmt"
+import (
+	"fmt"
+	"strings"
+)
 
 // duckdbEmitter produces the DuckDB leaf spellings. The dashboard ATTACHes the
 // SQLite file under the `jai` alias, so the physical table is `jai.issues`.
@@ -43,6 +46,15 @@ func (duckdbEmitter) textContains(col, pat string, negate bool) string {
 // VARCHAR list and using list_contains.
 func (duckdbEmitter) arrayContains(col, val string) string {
 	return fmt.Sprintf("list_contains(CAST(%s AS JSON)::VARCHAR[], %s)", col, quote(val))
+}
+
+// arrayContainsAny tests membership against a list of values in DuckDB.
+func (e duckdbEmitter) arrayContainsAny(col string, vals []string) string {
+	parts := make([]string, len(vals))
+	for i, v := range vals {
+		parts[i] = e.arrayContains(col, v)
+	}
+	return "(" + strings.Join(parts, " OR ") + ")"
 }
 
 // priorityRankExpr orders the priority column by the synced Jira rank from the
