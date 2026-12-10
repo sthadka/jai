@@ -100,18 +100,21 @@ func TestEngineTimeoutRespawnsCleanly(t *testing.T) {
 	}
 	t.Cleanup(func() { engine.Close() })
 
-	// Force a very short timeout and run a slow recursive query.
+	baselineGoroutines := runtime.NumGoroutine()
+
+	// Force a very short timeout and run a streaming query that emits rows
+	// before timing out so stdout has partial output in flight.
 	engine.mu.Lock()
 	engine.queryTimeout = 20 * time.Millisecond
 	engine.mu.Unlock()
 
-	_, err = engine.Query("SELECT count(*) FROM range(50000000) a, range(10) b")
+	_, err = engine.Query("SELECT range AS n FROM range(5000000)")
 	if err == nil || !strings.Contains(err.Error(), "timed out") {
-		// If DuckDB finished in <20ms on fast hardware, skip the timeout assertion.
 		t.Skipf("query completed before 20ms timeout (err=%v)", err)
 	}
 
-	// Restore normal timeout; next query must lazily respawn and return clean rows.
+	// Restore normal timeout; next query must lazily respawn and return clean rows
+	// with no stale bytes from the timed-out query.
 	engine.mu.Lock()
 	engine.queryTimeout = defaultQueryTimeout
 	engine.mu.Unlock()
@@ -122,5 +125,14 @@ func TestEngineTimeoutRespawnsCleanly(t *testing.T) {
 	}
 	if len(rows) != 1 || rows[0]["answer"] != float64(42) {
 		t.Fatalf("unexpected rows after respawn: %+v", rows)
+	}
+
+	// Allow brief settle for exec stderr copier of killed process to exit.
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for time.Now().Before(deadline) && runtime.NumGoroutine() > baselineGoroutines+2 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := runtime.NumGoroutine(); got > baselineGoroutines+2 {
+		t.Fatalf("goroutine leak after timeout respawn: baseline=%d got=%d", baselineGoroutines, got)
 	}
 }

@@ -171,7 +171,8 @@ func loadEmbedded() ([]Dashboard, error) {
 	return out, nil
 }
 
-// Embedded parses and returns the embedded default dashboards (cached via sync.Once).
+// Embedded parses and returns a deep copy of the embedded default dashboards
+// (parsed once via sync.Once) so callers cannot mutate the process-global cache.
 func Embedded() ([]Dashboard, error) {
 	embeddedOnce.Do(func() {
 		embeddedDBs, embeddedErr = loadEmbedded()
@@ -179,9 +180,31 @@ func Embedded() ([]Dashboard, error) {
 	if embeddedErr != nil {
 		return nil, embeddedErr
 	}
-	out := make([]Dashboard, len(embeddedDBs))
-	copy(out, embeddedDBs)
-	return out, nil
+	return cloneDashboards(embeddedDBs), nil
+}
+
+func cloneDashboards(src []Dashboard) []Dashboard {
+	out := make([]Dashboard, len(src))
+	for i, d := range src {
+		if len(d.Panels) > 0 {
+			panels := make([]Panel, len(d.Panels))
+			for j, p := range d.Panels {
+				if len(p.Filters) > 0 {
+					filters := make(map[string][]string, len(p.Filters))
+					for k, vals := range p.Filters {
+						cp := make([]string, len(vals))
+						copy(cp, vals)
+						filters[k] = cp
+					}
+					p.Filters = filters
+				}
+				panels[j] = p
+			}
+			d.Panels = panels
+		}
+		out[i] = d
+	}
+	return out
 }
 
 // DefaultDirs returns the runtime custom-spec directories in precedence order
