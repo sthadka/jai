@@ -161,19 +161,17 @@ func (c *Client) BulkFetchIssuesIter(ctx context.Context, idsOrKeys []string, op
 			close(results)
 		}()
 
-		stopped := false
 		for res := range results {
 			if res.err != nil {
 				yield(nil, res.err)
 				return
 			}
 			if !yield(res.page, nil) {
-				stopped = true
 				cancel()
 				return
 			}
 		}
-		if !stopped && ctx.Err() != nil {
+		if ctx.Err() != nil {
 			yield(nil, ctx.Err())
 		}
 	}

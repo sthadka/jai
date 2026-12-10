@@ -85,25 +85,6 @@ func (s *Service) loadIssues(projects []string) ([]issueSnap, error) {
 
 // issueDelivered applies the shared completion policy to a snapshot row: an issue is
 // delivered when it is resolved and (when done_resolutions is configured) carries a
-// genuine-done resolution. Issues-only completed cohorts reuse this so they agree with the
-// fact-based delivery metrics.
-func (s *Service) issueDelivered(it issueSnap) bool {
-	if it.resolved == nil {
-		return false
-	}
-	if s.pol.DoneResolutionsConfigured() {
-		return s.pol.IsDoneResolution(it.resolution)
-	}
-	return true
-}
-
-// isOpen reports whether an issue is still open for workload/ageing. Unknown/empty status
-// category is treated as open (surfaced), never dropped.
-func isOpen(it issueSnap) bool {
-	cat := strings.ToLower(strings.TrimSpace(it.category))
-	return cat != "done"
-}
-
 // netFlowProvider: arrivals (created) versus departures (current resolved) per period. Each
 // issue arrives once (by created) and departs at most once (by current resolved — snapshot
 // semantics, not a historical completion log). Series carries the net per period.
@@ -458,11 +439,4 @@ func (workloadProvider) Compute(s *Service, q Query) (*Result, error) {
 		r.Counts["(unknown status category)"] = unknownCategory
 	}
 	return r, nil
-}
-
-func timeOrZero(t *time.Time) time.Time {
-	if t == nil {
-		return time.Time{}
-	}
-	return *t
 }
