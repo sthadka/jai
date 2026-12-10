@@ -213,3 +213,103 @@ func TestFlowOccupancyAndEstimate_PersistedMatchesProvider(t *testing.T) {
 		t.Error("F1 (no story points) must have NULL estimate")
 	}
 }
+
+func TestSweepLineBoundaries_EnterBeforeFromAndExactExit(t *testing.T) {
+	pol := factPolicy()
+	store, svc := buildService(t, pol)
+	database := store.db
+
+	// Enters active at day(2) (before Range.From = day(4)), exits active to done at day(6) (exact sample timestamp).
+	upIssue(t, database, "SW-1", "ENG", "Story", "Closed", "Done", day(1), day(6), "Done", true)
+	cl(t, database, "sw1-a", "SW-1", "Backlog", "In Progress", day(2))
+	cl(t, database, "sw1-b", "SW-1", "In Progress", "Closed", day(6))
+
+	// Enters active at day(1) (before Range.From = day(4)) and remains open (ExitedAt == nil).
+	upIssue(t, database, "SW-2", "ENG", "Story", "In Progress", "In Progress", day(1), "", "", true)
+	cl(t, database, "sw2-a", "SW-2", "Backlog", "In Progress", day(1))
+
+	rebuild(t, store, pol)
+
+	rng := &TimeRange{From: timeOf(4), To: timeOf(8)}
+	cfd, err := svc.Compute(Query{Metric: MetricCFD, Range: rng, AsOf: timeOf(8)})
+	if err != nil {
+		t.Fatalf("Compute(cfd): %v", err)
+	}
+	if got := cfd.Counts[CFDKey(dayKey(4), StageActive)]; got != 2 {
+		t.Errorf("CFD day(4) active = %d, want 2", got)
+	}
+	if got := cfd.Counts[CFDKey(dayKey(6), StageActive)]; got != 1 {
+		t.Errorf("CFD day(6) active = %d, want 1", got)
+	}
+	if got := cfd.Counts[CFDKey(dayKey(6), StageDone)]; got != 1 {
+		t.Errorf("CFD day(6) done = %d, want 1", got)
+	}
+	if got := seriesCount(cfd.Series, dayKey(6)); got != 2 {
+		t.Errorf("CFD day(6) total = %d, want 2 (no double-count at exact exit)", got)
+	}
+
+	wip, err := svc.Compute(Query{Metric: MetricWIP, Range: rng, AsOf: timeOf(8)})
+	if err != nil {
+		t.Fatalf("Compute(wip): %v", err)
+	}
+	if got := seriesCount(wip.Series, dayKey(4)); got != 2 {
+		t.Errorf("WIP day(4) = %d, want 2 (entered before From)", got)
+	}
+	if got := seriesCount(wip.Series, dayKey(6)); got != 1 {
+		t.Errorf("WIP day(6) = %d, want 1 (exact exit excludes SW-1, open SW-2 stays)", got)
+	}
+	if got := seriesCount(wip.Series, dayKey(8)); got != 1 {
+		t.Errorf("WIP day(8) = %d, want 1 (open SW-2)", got)
+	}
+}
+
+func TestFlowOccupancy_NonDeliveryAndNullFallback(t *testing.T) {
+	pol := factPolicy()
+	store, svc := buildService(t, pol)
+	database := store.db
+
+	// Genuine delivered issue: active 4d out of 6d lead -> 4/6.
+	upIssue(t, database, "OC-1", "ENG", "Story", "Closed", "Done", day(1), day(7), "Done", true)
+	cl(t, database, "oc1-a", "OC-1", "Backlog", "In Progress", day(3))
+	cl(t, database, "oc1-b", "OC-1", "In Progress", "Closed", day(7))
+
+	// Resolved non-delivery issue ("Won't Do"): must be excluded and carry NULL flow_occupancy.
+	upIssue(t, database, "OC-ND", "ENG", "Story", "Closed", "Done", day(1), day(5), "Won't Do", true)
+	cl(t, database, "ocnd-a", "OC-ND", "Backlog", "In Progress", day(2))
+	cl(t, database, "ocnd-b", "OC-ND", "In Progress", "Closed", day(5))
+
+	rebuild(t, store, pol)
+
+	rows, err := store.FlowRows(nil)
+	if err != nil {
+		t.Fatalf("FlowRows: %v", err)
+	}
+	if fr := findFlow(rows, "OC-ND"); fr == nil || fr.FlowOccupancy != nil {
+		t.Fatalf("OC-ND (non-delivery) must have NULL persisted flow_occupancy, got %+v", fr)
+	}
+
+	r, err := svc.Compute(Query{Metric: MetricFlowOccupancy, AsOf: asOf})
+	if err != nil {
+		t.Fatalf("Compute(flow_occupancy): %v", err)
+	}
+	if r.Excluded["non-delivery resolution"] != 1 {
+		t.Errorf("excluded non-delivery resolution = %d, want 1", r.Excluded["non-delivery resolution"])
+	}
+	if r.Distribution.Count != 1 {
+		t.Fatalf("distribution count = %d, want 1", r.Distribution.Count)
+	}
+	assertFloat(t, "persisted fast-path p50", r.Distribution.P50, 4.0/6.0)
+
+	// Clear persisted flow_occupancy to exercise the lazy interval fallback branch.
+	if _, err := database.Exec(`UPDATE fact_issue_flow SET flow_occupancy = NULL WHERE issue_key = 'OC-1'`); err != nil {
+		t.Fatalf("clear flow_occupancy: %v", err)
+	}
+	rFallback, err := svc.Compute(Query{Metric: MetricFlowOccupancy, AsOf: asOf})
+	if err != nil {
+		t.Fatalf("Compute(flow_occupancy fallback): %v", err)
+	}
+	if rFallback.Distribution.Count != 1 {
+		t.Fatalf("fallback distribution count = %d, want 1", rFallback.Distribution.Count)
+	}
+	assertFloat(t, "lazy fallback p50", rFallback.Distribution.P50, 4.0/6.0)
+}
