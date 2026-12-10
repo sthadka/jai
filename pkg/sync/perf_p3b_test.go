@@ -6,8 +6,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/sthadka/jai/v8/pkg/config"
 	"github.com/sthadka/jai/v8/pkg/jira"
@@ -119,16 +121,19 @@ func TestSyncChangelogsStreamsPagesWithoutBuffering(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	page1Stored := make(chan struct{})
+	var page1Once sync.Once
 	var pageCalls atomic.Int32
 	var persistedBeforeLastPage atomic.Bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		n := pageCalls.Add(1)
 		if n == 3 {
-			// With a 1-slot worker buffer, by the time page 3 is requested page 1
-			// MUST already be persisted in SQLite (proving streaming, not full buffering).
-			var cnt int
-			if err := database.ReadDB().QueryRow(`SELECT COUNT(*) FROM changelog WHERE issue_key = 'STR-1'`).Scan(&cnt); err == nil && cnt >= 1 {
+			// Wait briefly for page 1's SQLite commit; if SyncChangelogsWithOptions
+			// buffered all pages before writing, page1Stored would never close here.
+			select {
+			case <-page1Stored:
 				persistedBeforeLastPage.Store(true)
+			case <-time.After(2 * time.Second):
 			}
 		}
 		next := ""
@@ -149,8 +154,14 @@ func TestSyncChangelogsStreamsPagesWithoutBuffering(t *testing.T) {
 	}))
 	defer srv.Close()
 
+	notifyStore := &changelogNotifyStore{
+		Store: database,
+		onInsert: func() {
+			page1Once.Do(func() { close(page1Stored) })
+		},
+	}
 	cfg := &config.Config{Sync: config.SyncConfig{Concurrency: 1}}
-	eng := New(database, jira.NewWithClient(srv.URL, srv.Client(), 100), cfg)
+	eng := New(notifyStore, jira.NewWithClient(srv.URL, srv.Client(), 100), cfg)
 	ch, err := eng.SyncChangelogsWithOptions(context.Background(), "", ChangelogSyncOptions{Force: true})
 	if err != nil {
 		t.Fatalf("SyncChangelogsWithOptions: %v", err)
@@ -166,6 +177,19 @@ func TestSyncChangelogsStreamsPagesWithoutBuffering(t *testing.T) {
 		t.Fatalf("pageCalls = %d, want 3", pageCalls.Load())
 	}
 	if !persistedBeforeLastPage.Load() {
-		t.Fatalf("page 1 was not persisted to SQLite before page 3 was fetched (buffering regression)")
+		t.Fatalf("page 1 was not persisted to SQLite before page 3 completed (buffering regression)")
 	}
+}
+
+type changelogNotifyStore struct {
+	db.Store
+	onInsert func()
+}
+
+func (s *changelogNotifyStore) InsertChangelogBatch(entries []*db.ChangelogEntry) error {
+	err := s.Store.InsertChangelogBatch(entries)
+	if err == nil && len(entries) > 0 && s.onInsert != nil {
+		s.onInsert()
+	}
+	return err
 }

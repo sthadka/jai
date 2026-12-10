@@ -136,7 +136,13 @@ func TestRunAutoSyncNonBlockingSkipsNetwork(t *testing.T) {
 	}()
 	root := &cobra.Command{Use: "jai"}
 	bindRoot(root, app)
-	root.AddCommand(queryCmd)
+	root.AddCommand(&cobra.Command{
+		Use:  "query",
+		Args: cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return cliFrom(cmd).runSQLQuery(args[0])
+		},
+	})
 	root.SetArgs([]string{"--config", cfgPath, "query", "SELECT 1 AS n"})
 
 	start := time.Now()
