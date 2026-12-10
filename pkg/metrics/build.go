@@ -33,7 +33,7 @@ type Builder struct {
 	// before the staging transaction opens. It is a test-only seam for exercising the
 	// cross-process read -> activate window (lost-update regression); production leaves
 	// it nil.
-	afterRead func()
+	afterRead  func()
 	afterBatch func(gen int64)
 }
 
@@ -389,6 +389,7 @@ func (b *Builder) loadIssueKeys(projects []string) ([]string, error) {
 	}
 	return keys, rows.Err()
 }
+
 // deleteGenerationChunked removes all rows belonging to gen in 5,000-row
 // transactions so SQLite never holds a long exclusive write lock during cleanup.
 func (b *Builder) deleteGenerationChunked(gen int64) error {

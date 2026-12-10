@@ -59,6 +59,7 @@ func (db *DB) UpsertUsersBatch(ctx context.Context, users []User) error {
 	}
 	return tx.Commit()
 }
+
 // GetUserDisplayName resolves a Jira account_id to its cached display name.
 func (db *DB) GetUserDisplayName(accountID string) (string, bool, error) {
 	if accountID == "" {

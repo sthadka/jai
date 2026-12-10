@@ -131,6 +131,7 @@ func TestEmitNeqEmptySemantics(t *testing.T) {
 	r = mustTranslate(t, `key not in (eng-1, eng-2)`, translateOpts(SQLite))
 	wantFragments(t, r.SQL, "(key IS NOT NULL AND key != '' AND key NOT IN (UPPER('eng-1'),UPPER('eng-2')))")
 }
+
 // TestEmitLiteralEscaping verifies single quotes in literals are doubled and an
 // injection attempt stays quoted data, never breaking out of the string.
 func TestEmitLiteralEscaping(t *testing.T) {

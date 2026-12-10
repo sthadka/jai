@@ -30,7 +30,7 @@ type CLI struct {
 	fields   string
 	format   string
 
-	engine   *core.Engine
+	engine *core.Engine
 }
 
 // cliCtxKey is the context key under which the active *CLI is stored.
