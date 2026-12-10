@@ -119,12 +119,17 @@ func gatherPrime(ctx context.Context, app *CLI) *primeContext {
 
 	if app.engine.Client == nil {
 		p.AuthErr = "not checked (no Jira client)"
-	} else if me, err := app.engine.Client.MySelf(ctx); err != nil {
-		p.AuthErr = err.Error()
 	} else {
-		p.AuthOK = true
-		p.AuthUser = me.DisplayName
-		p.AuthEmail = me.EmailAddress
+		authCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		me, err := app.engine.Client.MySelf(authCtx)
+		cancel()
+		if err != nil {
+			p.AuthErr = err.Error()
+		} else {
+			p.AuthOK = true
+			p.AuthUser = me.DisplayName
+			p.AuthEmail = me.EmailAddress
+		}
 	}
 
 	if info, err := os.Stat(cfg.DB.Path); err == nil {
