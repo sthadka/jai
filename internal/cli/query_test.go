@@ -386,9 +386,18 @@ func TestBuildDepsTree_MaxDepthAndCycles(t *testing.T) {
 		t.Fatalf("depth=1 must not expand D-2 children, got %+v", tree1.Links[0].Target.Links)
 	}
 
-	// Depth 3: expands D-2 -> D-3 and terminates cycle D-2 -> D-1 cleanly.
+	// Depth 3: expands D-2 -> D-3 and emits D-2 -> D-1 marked "(circular)".
 	tree3 := g.buildDepsTree("D-1", 3, map[string]bool{})
-	if len(tree3.Links) != 1 || len(tree3.Links[0].Target.Links) == 0 {
-		t.Fatalf("depth=3 expected D-2 children, got %+v", tree3)
+	if len(tree3.Links) != 1 || len(tree3.Links[0].Target.Links) != 2 {
+		t.Fatalf("depth=3 expected 2 children under D-2 (D-1 circular + D-3), got %+v", tree3)
+	}
+	foundCircular := false
+	for _, l := range tree3.Links[0].Target.Links {
+		if l.Target.Key == "D-1" && l.Target.Summary == "(circular)" {
+			foundCircular = true
+		}
+	}
+	if !foundCircular {
+		t.Errorf("expected D-2 -> D-1 back-edge marked (circular), got %+v", tree3.Links[0].Target.Links)
 	}
 }

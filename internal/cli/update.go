@@ -159,6 +159,7 @@ func (app *CLI) updateSetFields(cmd *cobra.Command, issueKey string, result *upd
 		jiraID     string
 		payloadVal interface{}
 		localVal   string
+		isColumn   bool
 	}
 	var batch []pendingUpdate
 	resolveAccountID := func(v string) (string, error) {
@@ -175,11 +176,13 @@ func (app *CLI) updateSetFields(cmd *cobra.Command, issueKey string, result *upd
 		value := strings.TrimSpace(parts[1])
 
 		var jiraID, fieldType, itemType string
+		var isColumn bool
 		for id, f := range fieldMap {
 			if f.Name == fieldName {
 				jiraID = id
 				fieldType = f.Type
 				itemType = f.ItemType
+				isColumn = f.IsColumn
 				break
 			}
 		}
@@ -211,7 +214,7 @@ func (app *CLI) updateSetFields(cmd *cobra.Command, issueKey string, result *upd
 				payloadVal = jira.MarkdownToADF(value)
 			}
 		}
-		batch = append(batch, pendingUpdate{fieldName: fieldName, jiraID: jiraID, payloadVal: payloadVal, localVal: localVal})
+		batch = append(batch, pendingUpdate{fieldName: fieldName, jiraID: jiraID, payloadVal: payloadVal, localVal: localVal, isColumn: isColumn})
 	}
 
 	if len(batch) == 0 {
@@ -266,8 +269,10 @@ func (app *CLI) updateSetFields(cmd *cobra.Command, issueKey string, result *upd
 		setClauses := make([]string, 0, len(succeeded)+1)
 		args := make([]interface{}, 0, len(succeeded)+1)
 		for _, u := range succeeded {
-			setClauses = append(setClauses, fmt.Sprintf("%s = ?", u.fieldName))
-			args = append(args, u.localVal)
+			if u.isColumn {
+				setClauses = append(setClauses, fmt.Sprintf("%s = ?", u.fieldName))
+				args = append(args, u.localVal)
+			}
 		}
 		setClauses = append(setClauses, "synced_at = datetime('now')")
 		args = append(args, issueKey)

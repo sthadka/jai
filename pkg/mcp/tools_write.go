@@ -1429,6 +1429,7 @@ func (s *Server) batchSetFields(ctx context.Context, issueKey string, setFields 
 		jiraID     string
 		payloadVal interface{}
 		localVal   string
+		isColumn   bool
 	}
 	batch := make([]item, 0, len(setFields))
 	for field, valueRaw := range setFields {
@@ -1459,7 +1460,7 @@ func (s *Server) batchSetFields(ctx context.Context, issueKey string, setFields 
 		} else if jira.IsADFField(fm.JiraID, fm.Type) {
 			payloadVal = jira.MarkdownToADF(value)
 		}
-		batch = append(batch, item{name: field, jiraID: fm.JiraID, payloadVal: payloadVal, localVal: localVal})
+		batch = append(batch, item{name: field, jiraID: fm.JiraID, payloadVal: payloadVal, localVal: localVal, isColumn: fm.IsColumn})
 	}
 	if len(batch) == 0 {
 		return 0, failed
@@ -1514,8 +1515,10 @@ func (s *Server) batchSetFields(ctx context.Context, issueKey string, setFields 
 		setClauses := make([]string, 0, len(succeeded)+1)
 		args := make([]interface{}, 0, len(succeeded)+1)
 		for _, it := range succeeded {
-			setClauses = append(setClauses, fmt.Sprintf("%s = ?", it.name))
-			args = append(args, it.localVal)
+			if it.isColumn {
+				setClauses = append(setClauses, fmt.Sprintf("%s = ?", it.name))
+				args = append(args, it.localVal)
+			}
 		}
 		setClauses = append(setClauses, "synced_at = datetime('now')")
 		args = append(args, issueKey)

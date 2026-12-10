@@ -102,21 +102,31 @@ var baseUpsertIssueCols = []string{
 	"synced_at",
 	"resolution", "start_date", "due_date",
 	"original_estimate", "time_spent", "remaining_estimate",
-	"subtask_keys", "sprint_id", "sprint_name", "attachment_count",
+	"subtask_keys", "sprint_id", "sprint_name",
 }
 
 var upsertIssueSQLCache sync.Map // extra-column signature -> compiled INSERT ... ON CONFLICT SQL
 
-func cachedUpsertIssueSQL(extraKeys []string) string {
+func cachedUpsertIssueSQL(extraKeys []string, includeAttachmentCount bool) string {
 	sig := ""
+	if includeAttachmentCount {
+		sig = "+att|"
+	}
 	if len(extraKeys) > 0 {
-		sig = strings.Join(extraKeys, ",")
+		sig += strings.Join(extraKeys, ",")
 	}
 	if v, ok := upsertIssueSQLCache.Load(sig); ok {
 		return v.(string)
 	}
-	cols := make([]string, 0, len(baseUpsertIssueCols)+len(extraKeys))
+	extraCap := len(extraKeys)
+	if includeAttachmentCount {
+		extraCap++
+	}
+	cols := make([]string, 0, len(baseUpsertIssueCols)+extraCap)
 	cols = append(cols, baseUpsertIssueCols...)
+	if includeAttachmentCount {
+		cols = append(cols, "attachment_count")
+	}
 	cols = append(cols, extraKeys...)
 
 	placeholders := make([]string, len(cols))
@@ -125,18 +135,10 @@ func cachedUpsertIssueSQL(extraKeys []string) string {
 	for i, c := range cols {
 		placeholders[i] = "?"
 		if c != "id" {
-			if c == "attachment_count" {
-				idUpdates = append(idUpdates, "attachment_count = COALESCE(excluded.attachment_count, issues.attachment_count)")
-			} else {
-				idUpdates = append(idUpdates, c+" = excluded."+c)
-			}
+			idUpdates = append(idUpdates, c+" = excluded."+c)
 		}
 		if c != "key" {
-			if c == "attachment_count" {
-				keyUpdates = append(keyUpdates, "attachment_count = COALESCE(excluded.attachment_count, issues.attachment_count)")
-			} else {
-				keyUpdates = append(keyUpdates, c+" = excluded."+c)
-			}
+			keyUpdates = append(keyUpdates, c+" = excluded."+c)
 		}
 	}
 	query := fmt.Sprintf(
@@ -161,7 +163,11 @@ func buildUpsertIssue(issue *Issue, extra map[string]interface{}) (string, []int
 	if issue.StartDate != "" {
 		startDateVal = issue.StartDate
 	}
-	vals := make([]interface{}, 0, len(baseUpsertIssueCols)+len(extra))
+	extraCap := len(extra)
+	if issue.AttachmentCount.Valid {
+		extraCap++
+	}
+	vals := make([]interface{}, 0, len(baseUpsertIssueCols)+extraCap)
 	vals = append(vals,
 		idVal, issue.Key, issue.Project, issue.Type, issue.Summary, issue.Description,
 		issue.Status, issue.StatusCategory, issue.Priority,
@@ -172,8 +178,11 @@ func buildUpsertIssue(issue *Issue, extra map[string]interface{}) (string, []int
 		time.Now().UTC().Format(time.RFC3339),
 		issue.Resolution, startDateVal, issue.DueDate,
 		issue.OriginalEstimate, issue.TimeSpent, issue.RemainingEstimate,
-		issue.SubtaskKeys, issue.SprintID, issue.SprintName, issue.AttachmentCount,
+		issue.SubtaskKeys, issue.SprintID, issue.SprintName,
 	)
+	if issue.AttachmentCount.Valid {
+		vals = append(vals, issue.AttachmentCount.Int64)
+	}
 
 	var extraKeys []string
 	if len(extra) > 0 {
@@ -186,7 +195,7 @@ func buildUpsertIssue(issue *Issue, extra map[string]interface{}) (string, []int
 			vals = append(vals, extra[k])
 		}
 	}
-	return cachedUpsertIssueSQL(extraKeys), vals
+	return cachedUpsertIssueSQL(extraKeys, issue.AttachmentCount.Valid), vals
 }
 
 const upsertIssueBlobSQL = `

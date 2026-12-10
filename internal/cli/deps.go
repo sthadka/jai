@@ -233,17 +233,17 @@ func (app *CLI) buildDepsTree(issueKey string, depth int, visited map[string]boo
 			WITH RECURSIVE dep_walk(src, link_type, direction, dst, linked_summary, linked_status, linked_project, lvl, path) AS (
 				SELECT l.issue_key, l.link_type, l.direction, l.linked_key,
 				       COALESCE(l.linked_summary,''), COALESCE(l.linked_status,''), COALESCE(l.linked_project,''),
-				       1, ',' || l.issue_key || ',' || l.linked_key || ','
+				       1, ',' || l.issue_key || ','
 				FROM issue_links l
 				WHERE l.issue_key = ?
 				UNION ALL
 				SELECT l.issue_key, l.link_type, l.direction, l.linked_key,
 				       COALESCE(l.linked_summary,''), COALESCE(l.linked_status,''), COALESCE(l.linked_project,''),
-				       w.lvl + 1, w.path || l.linked_key || ','
+				       w.lvl + 1, w.path || w.dst || ','
 				FROM issue_links l
 				JOIN dep_walk w ON l.issue_key = w.dst
 				WHERE w.lvl < ?
-				  AND instr(w.path, ',' || l.linked_key || ',') = 0
+				  AND instr(w.path, ',' || w.dst || ',') = 0
 			)
 			SELECT DISTINCT w.src, w.link_type, w.direction, w.dst,
 			       w.linked_summary, w.linked_status, w.linked_project,

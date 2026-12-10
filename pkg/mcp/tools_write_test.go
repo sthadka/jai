@@ -125,6 +125,78 @@ func TestJaiSetContributorsWrapsUserObjects(t *testing.T) {
 	}
 }
 
+func TestJaiUpdate_BatchesFieldsAndPreservesOrdering(t *testing.T) {
+	var ops []string
+	var putBody map[string]interface{}
+	jiraSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPut && r.URL.Path == "/rest/api/3/issue/ROX-1":
+			ops = append(ops, "PUT:fields")
+			_ = json.NewDecoder(r.Body).Decode(&putBody)
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodGet && r.URL.Path == "/rest/api/3/issue/ROX-1/transitions":
+			ops = append(ops, "GET:transitions")
+			_, _ = w.Write([]byte(`{"transitions":[{"id":"31","name":"Done","to":{"name":"Done"}}]}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/rest/api/3/issue/ROX-1/transitions":
+			ops = append(ops, "POST:transition")
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodGet && r.URL.Path == "/rest/api/3/issue/ROX-1":
+			_, _ = w.Write([]byte(`{"id":"1","key":"ROX-1","fields":{"summary":"Updated summary","status":{"name":"Done"}}}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/rest/api/3/issue/ROX-1/comment":
+			ops = append(ops, "POST:comment")
+			_, _ = w.Write([]byte(`{"id":"c-99"}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer jiraSrv.Close()
+	srv := writeTestServer(t, jiraSrv.URL)
+	if err := srv.db.UpsertIssue(&db.Issue{Key: "ROX-1", Project: "ROX", Summary: "Old summary", Status: "Open"}, nil); err != nil {
+		t.Fatalf("UpsertIssue: %v", err)
+	}
+
+	// Add an unpromoted custom field (IsColumn: false) to prove batchSetFields
+	// still updates promoted columns locally without failing on missing columns.
+	if err := srv.db.UpsertFieldMapping(&db.FieldMapping{
+		JiraID: "customfield_99901", JiraName: "Notes", Name: "sparse_notes", Type: "text", IsCustom: true, IsColumn: false,
+	}); err != nil {
+		t.Fatalf("UpsertFieldMapping: %v", err)
+	}
+
+	req := mcp.CallToolRequest{
+		Params: mcp.CallToolParams{
+			Arguments: map[string]interface{}{
+				"key": "ROX-1",
+				"set": map[string]interface{}{
+					"summary":      "Updated summary",
+					"sparse_notes": "Sparse note",
+				},
+				"transition": "Done",
+				"comment":    "Closing out",
+			},
+		},
+	}
+	res, err := srv.handleJaiUpdate(context.Background(), req)
+	if err != nil {
+		t.Fatalf("handleJaiUpdate: %v", err)
+	}
+	if res.IsError {
+		t.Fatalf("handleJaiUpdate returned error: %s", toolText(res))
+	}
+	wantOps := []string{"PUT:fields", "GET:transitions", "POST:transition", "POST:comment"}
+	if !reflect.DeepEqual(ops, wantOps) {
+		t.Fatalf("operation order = %v, want %v", ops, wantOps)
+	}
+	fields, _ := putBody["fields"].(map[string]interface{})
+	if fields["summary"] != "Updated summary" || fields["customfield_99901"] != "Sparse note" {
+		t.Fatalf("batched PUT fields = %#v", fields)
+	}
+	var summary string
+	if err := srv.db.QueryRow(`SELECT summary FROM issues WHERE key = 'ROX-1'`).Scan(&summary); err != nil || summary != "Updated summary" {
+		t.Fatalf("local summary = (%q, %v), want (Updated summary, nil)", summary, err)
+	}
+}
+
 func toolText(res *mcp.CallToolResult) string {
 	if len(res.Content) == 0 {
 		return ""
