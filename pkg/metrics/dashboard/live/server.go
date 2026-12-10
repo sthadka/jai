@@ -1,6 +1,7 @@
 package live
 
 import (
+	"container/list"
 	"embed"
 	"encoding/json"
 	"fmt"
@@ -11,7 +12,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-
 	"github.com/sthadka/jai/v7/pkg/jql"
 	"github.com/sthadka/jai/v7/pkg/metrics/dashboard/specs"
 )
@@ -56,9 +56,78 @@ type Server struct {
 	// lazily on first use and on every /meta refresh so a resync is picked up
 	// without a restart. Guarded by mu.
 	jqlFields jql.FieldMap
+	// qCache caches /q JSON responses keyed by (activeGeneration, QueryParams)
+	// with bounded LRU eviction so repeat dashboard loads return in <1ms.
+	qCache *queryLRUCache
+	// genCheckedAt tracks the last time active generation was probed on /q.
+	genCheckedAt time.Time
 	// mu guards the live-refreshed projects/generation metadata (updated on /meta
 	// so a rebuild is honored without a restart).
 	mu sync.RWMutex
+}
+
+const (
+	queryCacheMaxEntries = 256
+	genRefreshTTL        = time.Second
+)
+
+type queryCacheKey struct {
+	gen    string
+	params QueryParams
+}
+
+type queryCacheEntry struct {
+	key  queryCacheKey
+	sql  string
+	rows []map[string]any
+}
+
+type queryLRUCache struct {
+	mu      sync.Mutex
+	maxSize int
+	order   *list.List
+	items   map[queryCacheKey]*list.Element
+}
+
+func newQueryLRUCache(maxSize int) *queryLRUCache {
+	return &queryLRUCache{
+		maxSize: maxSize,
+		order:   list.New(),
+		items:   make(map[queryCacheKey]*list.Element, maxSize),
+	}
+}
+
+func (c *queryLRUCache) Get(key queryCacheKey) (string, []map[string]any, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	el, ok := c.items[key]
+	if !ok {
+		return "", nil, false
+	}
+	c.order.MoveToFront(el)
+	ent := el.Value.(*queryCacheEntry)
+	return ent.sql, ent.rows, true
+}
+
+func (c *queryLRUCache) Put(key queryCacheKey, sql string, rows []map[string]any) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if el, ok := c.items[key]; ok {
+		ent := el.Value.(*queryCacheEntry)
+		ent.sql = sql
+		ent.rows = rows
+		c.order.MoveToFront(el)
+		return
+	}
+	el := c.order.PushFront(&queryCacheEntry{key: key, sql: sql, rows: rows})
+	c.items[key] = el
+	if c.order.Len() > c.maxSize {
+		back := c.order.Back()
+		if back != nil {
+			c.order.Remove(back)
+			delete(c.items, back.Value.(*queryCacheEntry).key)
+		}
+	}
 }
 
 // NewServer wires routes over the given engine and active-generation metadata.
@@ -77,6 +146,7 @@ func NewServer(engine *Engine, projects []string, generation any) *Server {
 		caps:             map[string]bool{},
 		deliveredGenuine: deliveredGenuine,
 		csrfToken:        newCSRFToken(),
+		qCache:           newQueryLRUCache(queryCacheMaxEntries),
 	}
 	s.routes()
 	return s
@@ -144,6 +214,9 @@ func (s *Server) ListenAndServe(port int) (string, *http.Server, error) {
 	httpSrv := &http.Server{
 		Handler:           s.mux,
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      defaultQueryTimeout + 10*time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
 	url := fmt.Sprintf("http://%s/", ln.Addr().String())
 	go func() { _ = httpSrv.Serve(ln) }()
@@ -181,6 +254,7 @@ func (s *Server) handleMeta(w http.ResponseWriter, r *http.Request) {
 	if gen, err := FetchGeneration(s.engine); err == nil && gen != nil {
 		s.mu.Lock()
 		s.generation = gen
+		s.genCheckedAt = time.Now()
 		s.mu.Unlock()
 	}
 	// Rebuild the JQL field map so a resync that added fields is picked up live.
@@ -232,15 +306,48 @@ func (s *Server) handleQuery(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
+	genKey := s.activeGenerationKey()
+	if genKey != "" && s.qCache != nil {
+		if cachedSQL, cachedRows, ok := s.qCache.Get(queryCacheKey{gen: genKey, params: params}); ok {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"sql":  cachedSQL,
+				"rows": cachedRows,
+			})
+			return
+		}
+	}
 	rows, err := s.engine.Query(sql)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
+	if genKey != "" && s.qCache != nil {
+		s.qCache.Put(queryCacheKey{gen: genKey, params: params}, sql, rows)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"sql":  sql,
 		"rows": rows,
 	})
+}
+
+func (s *Server) activeGenerationKey() string {
+	s.mu.RLock()
+	gen := s.generation
+	fresh := time.Since(s.genCheckedAt) < genRefreshTTL
+	s.mu.RUnlock()
+	if (!fresh || gen == nil) && s.engine != nil {
+		if liveGen, err := FetchGeneration(s.engine); err == nil && liveGen != nil {
+			s.mu.Lock()
+			s.generation = liveGen
+			s.genCheckedAt = time.Now()
+			s.mu.Unlock()
+			gen = liveGen
+		}
+	}
+	if gen == nil {
+		return ""
+	}
+	return fmt.Sprintf("%v", gen)
 }
 
 // handleIssues is the read-only drill-through: it lists the individual issues

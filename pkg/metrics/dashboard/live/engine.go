@@ -25,16 +25,17 @@ const eoqMarker = "__jai_eoq__"
 // treats it as the end-of-query delimiter.
 const markerLine = `[{"` + eoqMarker + `":"` + eoqMarker + `"}]`
 
-// queryTimeout bounds a single /q round-trip against the persistent process so a
+// defaultQueryTimeout bounds a single /q round-trip against the persistent process so a
 // pathological query can never hang the server forever.
-const queryTimeout = 60 * time.Second
+const defaultQueryTimeout = 60 * time.Second
 
-// stderrSettle bounds how long QueryCheck waits for the DuckDB stderr copier to
-// surface a diagnostic after a statement returned no stdout output. It is only
-// paid when a query yields zero rows (ambiguous: a legitimately empty result or
-// a failed statement whose error went only to stderr), never on the fast path.
-const stderrSettle = 150 * time.Millisecond
+// stderrFlushGrace bounds how long QueryCheck waits for the DuckDB stderr copier
+// goroutine to deliver an error diagnostic after a zero-row statement.
+const stderrFlushGrace = 10 * time.Millisecond
 
+// maxStderrBytes caps the retained DuckDB stderr buffer to 64 KiB so a
+// long-running dashboard server never leaks memory on repeated diagnostics.
+const maxStderrBytes = 64 << 10
 // refreshActiveGen re-binds the `g` DuckDB variable to the currently-active fact
 // generation. It is prepended to every /q query so a `metrics rebuild` that
 // publishes a new generation (and DELETEs the obsolete one) is served live
@@ -68,13 +69,17 @@ type EngineConfig struct {
 // ATTACHed READ_ONLY. Queries are serialized over a single stdin/stdout pipe;
 // holding one process is lower latency than a subprocess per query.
 type Engine struct {
-	cmd        *exec.Cmd
-	stdin      io.WriteCloser
-	out        *bufio.Reader
-	stderr     *syncBuffer
-	mu         sync.Mutex
-	closed     bool
-	doneResSet bool
+	cfg          EngineConfig
+	bin          string
+	queryTimeout time.Duration
+	cmd          *exec.Cmd
+	stdin        io.WriteCloser
+	out          *bufio.Reader
+	stderr       *syncBuffer
+	mu           sync.Mutex
+	closed       bool
+	unhealthy    bool
+	doneResSet   bool
 }
 
 // DoneResolutionsConfigured reports whether the engine was configured with at
@@ -91,35 +96,72 @@ func NewEngine(cfg EngineConfig) (*Engine, error) {
 		return nil, ErrDuckDBNotFound
 	}
 
-	// `:memory:` is the DuckDB catalog the ATTACH lives in; the READ_ONLY guarantee
-	// is on the SQLite ATTACH below, which keeps jai.db untouched (see docs/attach.sql).
-	cmd := exec.Command(bin, ":memory:")
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		return nil, fmt.Errorf("duckdb stdin: %w", err)
-	}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return nil, fmt.Errorf("duckdb stdout: %w", err)
-	}
-	stderrBuf := &syncBuffer{}
-	cmd.Stderr = stderrBuf
-	if err := cmd.Start(); err != nil {
-		return nil, fmt.Errorf("start duckdb: %w", err)
-	}
-
 	e := &Engine{
-		cmd:    cmd,
-		stdin:  stdin,
-		out:    bufio.NewReaderSize(stdout, 1<<20),
-		stderr: stderrBuf,
+		cfg:          cfg,
+		bin:          bin,
+		queryTimeout: defaultQueryTimeout,
 	}
-
-	if err := e.setup(cfg); err != nil {
-		e.Close()
+	if err := e.startLocked(); err != nil {
 		return nil, err
 	}
 	return e, nil
+}
+
+func (e *Engine) timeout() time.Duration {
+	if e.queryTimeout > 0 {
+		return e.queryTimeout
+	}
+	return defaultQueryTimeout
+}
+
+// startLocked spawns a fresh duckdb subprocess and runs setup. Callers must hold e.mu.
+func (e *Engine) startLocked() error {
+	// `:memory:` is the DuckDB catalog the ATTACH lives in; the READ_ONLY guarantee
+	// is on the SQLite ATTACH below, which keeps jai.db untouched (see docs/attach.sql).
+	cmd := exec.Command(e.bin, ":memory:")
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return fmt.Errorf("duckdb stdin: %w", err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return fmt.Errorf("duckdb stdout: %w", err)
+	}
+	stderrBuf := &syncBuffer{maxBytes: maxStderrBytes}
+	cmd.Stderr = stderrBuf
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("start duckdb: %w", err)
+	}
+
+	e.cmd = cmd
+	e.stdin = stdin
+	e.out = bufio.NewReaderSize(stdout, 1<<20)
+	e.stderr = stderrBuf
+	e.unhealthy = false
+
+	if err := e.setup(e.cfg); err != nil {
+		e.killLocked()
+		return err
+	}
+	return nil
+}
+
+// killLocked terminates the current duckdb subprocess and marks the engine
+// unhealthy so the next query lazily respawns a clean process. Callers must hold e.mu.
+func (e *Engine) killLocked() {
+	if e.stdin != nil {
+		_ = e.stdin.Close()
+		e.stdin = nil
+	}
+	if e.cmd != nil {
+		if e.cmd.Process != nil {
+			_ = e.cmd.Process.Kill()
+		}
+		_ = e.cmd.Wait()
+		e.cmd = nil
+	}
+	e.out = nil
+	e.unhealthy = true
 }
 
 // setup pins JSON output mode, attaches jai.db READ_ONLY, and binds the active
@@ -185,6 +227,11 @@ func (e *Engine) Query(sql string) ([]map[string]any, error) {
 	if e.closed {
 		return nil, errors.New("duckdb engine closed")
 	}
+	if e.unhealthy || e.cmd == nil {
+		if err := e.startLocked(); err != nil {
+			return nil, fmt.Errorf("duckdb respawn: %w", err)
+		}
+	}
 	return e.query(refreshActiveGen + "\n" + sql)
 }
 
@@ -207,6 +254,11 @@ func (e *Engine) QueryCheck(sql string) ([]map[string]any, error) {
 	if e.closed {
 		return nil, errors.New("duckdb engine closed")
 	}
+	if e.unhealthy || e.cmd == nil {
+		if err := e.startLocked(); err != nil {
+			return nil, fmt.Errorf("duckdb respawn: %w", err)
+		}
+	}
 	before := e.stderr.Len()
 	rows, err := e.query(refreshActiveGen + "\n" + sql)
 	if err != nil {
@@ -215,16 +267,17 @@ func (e *Engine) QueryCheck(sql string) ([]map[string]any, error) {
 	if len(rows) > 0 {
 		return rows, nil
 	}
-	deadline := time.Now().Add(stderrSettle)
-	for {
+	if msg := strings.TrimSpace(e.stderr.TailFrom(before)); msg != "" {
+		return nil, errors.New(msg)
+	}
+	deadline := time.Now().Add(stderrFlushGrace)
+	for time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
 		if msg := strings.TrimSpace(e.stderr.TailFrom(before)); msg != "" {
 			return nil, errors.New(msg)
 		}
-		if time.Now().After(deadline) {
-			return rows, nil
-		}
-		time.Sleep(2 * time.Millisecond)
 	}
+	return rows, nil
 }
 
 // syncBuffer is a goroutine-safe byte accumulator used to capture the DuckDB
@@ -233,14 +286,29 @@ func (e *Engine) QueryCheck(sql string) ([]map[string]any, error) {
 // would race. TailFrom returns everything appended since an earlier Len offset,
 // letting QueryCheck isolate one call's diagnostic.
 type syncBuffer struct {
-	mu  sync.Mutex
-	buf []byte
+	mu       sync.Mutex
+	buf      []byte
+	maxBytes int
+	total    int64
 }
 
 func (b *syncBuffer) Write(p []byte) (int, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.total += int64(len(p))
+	limit := b.maxBytes
+	if limit <= 0 {
+		limit = maxStderrBytes
+	}
+	if len(p) >= limit {
+		b.buf = append(b.buf[:0], p[len(p)-limit:]...)
+		return len(p), nil
+	}
 	b.buf = append(b.buf, p...)
+	if excess := len(b.buf) - limit; excess > 0 {
+		copy(b.buf, b.buf[excess:])
+		b.buf = b.buf[:limit]
+	}
 	return len(p), nil
 }
 
@@ -250,19 +318,23 @@ func (b *syncBuffer) String() string {
 	return string(b.buf)
 }
 
-func (b *syncBuffer) Len() int {
+func (b *syncBuffer) Len() int64 {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return len(b.buf)
+	return b.total
 }
 
-func (b *syncBuffer) TailFrom(n int) string {
+func (b *syncBuffer) TailFrom(offset int64) string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if n < 0 || n > len(b.buf) {
-		n = 0
+	delta := b.total - offset
+	if delta <= 0 {
+		return ""
 	}
-	return string(b.buf[n:])
+	if delta > int64(len(b.buf)) {
+		delta = int64(len(b.buf))
+	}
+	return string(b.buf[len(b.buf)-int(delta):])
 }
 
 // query writes a statement plus the sentinel and reads rows until the sentinel.
@@ -271,6 +343,7 @@ func (e *Engine) query(sql string) ([]map[string]any, error) {
 	stmt := strings.TrimRight(strings.TrimSpace(sql), ";")
 	payload := stmt + ";\nSELECT '" + eoqMarker + "' AS " + eoqMarker + ";\n"
 	if _, err := io.WriteString(e.stdin, payload); err != nil {
+		e.killLocked()
 		return nil, fmt.Errorf("duckdb write: %w", err)
 	}
 
@@ -284,13 +357,23 @@ func (e *Engine) query(sql string) ([]map[string]any, error) {
 		done <- readResult{rows, err}
 	}()
 
+	timer := time.NewTimer(e.timeout())
+	defer timer.Stop()
+
 	select {
 	case r := <-done:
 		if r.err != nil {
-			return nil, fmt.Errorf("duckdb query (%s): %w", strings.TrimSpace(e.stderr.String()), r.err)
+			errMsg := strings.TrimSpace(e.stderr.String())
+			e.killLocked()
+			return nil, fmt.Errorf("duckdb query (%s): %w", errMsg, r.err)
 		}
 		return r.rows, nil
-	case <-time.After(queryTimeout):
+	case <-timer.C:
+		// Terminate the subprocess and close pipes so the reader goroutine
+		// unblocks and exits immediately, preventing both goroutine leaks and
+		// stdout stream desynchronization for subsequent queries.
+		e.killLocked()
+		<-done
 		return nil, errors.New("duckdb query timed out")
 	}
 }
