@@ -64,8 +64,10 @@ type EngineConfig struct {
 	// the measure matches nothing (the dashboard renders it as an explicit
 	// unavailable card), never fabricated data.
 	BlockerLinkTypes []string
+	// PoolSize optionally enables a bounded pool of read-only DuckDB workers
+	// (clamped to [1, 4]). Default (<=1) uses a single persistent process.
+	PoolSize int
 }
-
 // Engine owns one long-lived `duckdb` process in JSON output mode with jai.db
 // ATTACHed READ_ONLY. Queries are serialized over a single stdin/stdout pipe;
 // holding one process is lower latency than a subprocess per query.
@@ -81,6 +83,8 @@ type Engine struct {
 	closed       bool
 	unhealthy    bool
 	doneResSet   bool
+	pool         chan *Engine
+	poolWorkers  []*Engine
 }
 
 // DoneResolutionsConfigured reports whether the engine was configured with at
@@ -95,6 +99,33 @@ func NewEngine(cfg EngineConfig) (*Engine, error) {
 	bin, err := exec.LookPath("duckdb")
 	if err != nil {
 		return nil, ErrDuckDBNotFound
+	}
+
+	poolSize := min(4, max(1, cfg.PoolSize))
+	if poolSize > 1 {
+		e := &Engine{
+			cfg:         cfg,
+			bin:         bin,
+			pool:        make(chan *Engine, poolSize),
+			poolWorkers: make([]*Engine, 0, poolSize),
+			doneResSet:  len(cfg.DoneResolutions) > 0,
+		}
+		workerCfg := cfg
+		workerCfg.PoolSize = 1
+		for range poolSize {
+			w := &Engine{
+				cfg:          workerCfg,
+				bin:          bin,
+				queryTimeout: defaultQueryTimeout,
+			}
+			if err := w.startLocked(); err != nil {
+				_ = e.Close()
+				return nil, err
+			}
+			e.poolWorkers = append(e.poolWorkers, w)
+			e.pool <- w
+		}
+		return e, nil
 	}
 
 	e := &Engine{
@@ -223,6 +254,11 @@ func (e *Engine) setup(cfg EngineConfig) error {
 // Query runs a single SELECT against the persistent process and returns the
 // decoded JSON rows. It is safe for concurrent callers (serialized internally).
 func (e *Engine) Query(sql string) ([]map[string]any, error) {
+	if e.pool != nil {
+		w := <-e.pool
+		defer func() { e.pool <- w }()
+		return w.Query(sql)
+	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.closed {
@@ -250,6 +286,11 @@ func (e *Engine) Query(sql string) ([]map[string]any, error) {
 // the stderr copier goroutine (separate pipe) to flush any diagnostic for THIS
 // call before concluding the result was legitimately empty.
 func (e *Engine) QueryCheck(sql string) ([]map[string]any, error) {
+	if e.pool != nil {
+		w := <-e.pool
+		defer func() { e.pool <- w }()
+		return w.QueryCheck(sql)
+	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.closed {
@@ -420,6 +461,9 @@ func (e *Engine) Close() error {
 		return nil
 	}
 	e.closed = true
+	for _, w := range e.poolWorkers {
+		_ = w.Close()
+	}
 	if e.stdin != nil {
 		_, _ = io.WriteString(e.stdin, ".quit\n")
 		_ = e.stdin.Close()

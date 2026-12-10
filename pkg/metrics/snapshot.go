@@ -112,40 +112,62 @@ type netFlowProvider struct{}
 func (netFlowProvider) Metric() string { return MetricNetFlow }
 
 func (netFlowProvider) Compute(s *Service, q Query) (*Result, error) {
-	issues, err := s.loadIssues(q.Projects)
-	if err != nil {
-		return nil, err
-	}
 	period := q.Period
 	if period == "" {
 		period = "month"
+	}
+	args, where := projectFilter(q.Projects, "project")
+	var total int
+	if err := s.db.ReadDB().QueryRow(`SELECT COUNT(*) FROM issues WHERE 1=1`+where, args...).Scan(&total); err != nil {
+		return nil, err
 	}
 	created := map[string]int{}
 	resolved := map[string]int{}
 	seen := map[string]bool{}
 	var createdTotal, resolvedTotal int
-	addPeriod := func(k string) {
-		if !seen[k] {
+	scanCol := func(col string, dest map[string]int, sum *int) error {
+		qStr := `SELECT ` + col + ` FROM issues WHERE ` + col + ` IS NOT NULL AND TRIM(` + col + `) != ''` + where
+		qArgs := append([]any(nil), args...)
+		if q.Range != nil {
+			if !q.Range.From.IsZero() {
+				qStr += ` AND ` + col + ` >= ?`
+				qArgs = append(qArgs, dbTime(q.Range.From))
+			}
+			if !q.Range.To.IsZero() {
+				qStr += ` AND ` + col + ` < ?`
+				qArgs = append(qArgs, dbTime(q.Range.To))
+			}
+		}
+		rows, err := s.db.ReadDB().Query(qStr, qArgs...)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var ts string
+			if err := rows.Scan(&ts); err != nil {
+				return err
+			}
+			t := parseDBTime(ts)
+			if t.IsZero() || !q.Range.contains(t) {
+				continue
+			}
+			k := periodKey(t, period)
+			dest[k]++
+			*sum++
 			seen[k] = true
 		}
+		return rows.Err()
+	}
+	if err := scanCol("created", created, &createdTotal); err != nil {
+		return nil, err
+	}
+	if err := scanCol("resolved", resolved, &resolvedTotal); err != nil {
+		return nil, err
 	}
 	r := s.newResult(q)
 	r.Cohort = "created vs current resolved"
 	r.Policies["period"] = period
-	for _, it := range issues {
-		if it.created != nil && q.Range.contains(*it.created) {
-			k := periodKey(*it.created, period)
-			created[k]++
-			createdTotal++
-			addPeriod(k)
-		}
-		if it.resolved != nil && q.Range.contains(*it.resolved) {
-			k := periodKey(*it.resolved, period)
-			resolved[k]++
-			resolvedTotal++
-			addPeriod(k)
-		}
-	}
 	periods := make([]string, 0, len(seen))
 	for k := range seen {
 		periods = append(periods, k)
@@ -159,7 +181,7 @@ func (netFlowProvider) Compute(s *Service, q Query) (*Result, error) {
 		"resolved": resolvedTotal,
 		"net":      createdTotal - resolvedTotal,
 	}
-	r.Eligible = len(issues)
+	r.Eligible = total
 	return r, nil
 }
 
@@ -183,11 +205,30 @@ type agedOpenProvider struct{}
 func (agedOpenProvider) Metric() string { return MetricAgedOpen }
 
 func (agedOpenProvider) Compute(s *Service, q Query) (*Result, error) {
-	issues, err := s.loadIssues(q.Projects)
+	asOf := s.asOf(q)
+	sqlQ := `SELECT
+	           CASE
+	             WHEN created IS NULL OR TRIM(created) = '' THEN 'unknown'
+	             WHEN CAST(julianday(?) - julianday(created) AS INTEGER) <= 7 THEN '0-7d'
+	             WHEN CAST(julianday(?) - julianday(created) AS INTEGER) <= 30 THEN '8-30d'
+	             WHEN CAST(julianday(?) - julianday(created) AS INTEGER) <= 90 THEN '31-90d'
+	             WHEN CAST(julianday(?) - julianday(created) AS INTEGER) <= 180 THEN '91-180d'
+	             ELSE '>180d'
+	           END AS bucket,
+	           COUNT(*)
+	         FROM issues
+	         WHERE LOWER(TRIM(COALESCE(status_category, ''))) != 'done'`
+	asOfStr := dbTime(asOf)
+	pArgs, where := projectFilter(q.Projects, "project")
+	args := make([]any, 0, 4+len(pArgs))
+	args = append(args, asOfStr, asOfStr, asOfStr, asOfStr)
+	args = append(args, pArgs...)
+	sqlQ += where + ` GROUP BY 1`
+	rows, err := s.db.ReadDB().Query(sqlQ, args...)
 	if err != nil {
 		return nil, err
 	}
-	asOf := s.asOf(q)
+	defer rows.Close()
 	r := s.newResult(q)
 	r.Cohort = "open issues (status category != done)"
 	r.Counts = map[string]int{}
@@ -195,20 +236,21 @@ func (agedOpenProvider) Compute(s *Service, q Query) (*Result, error) {
 		r.Counts[b.label] = 0
 	}
 	var unknownAge int
-	for _, it := range issues {
-		if !isOpen(it) {
-			continue
+	for rows.Next() {
+		var bucket string
+		var cnt int
+		if err := rows.Scan(&bucket, &cnt); err != nil {
+			return nil, err
 		}
-		r.Eligible++
-		if it.created == nil {
-			unknownAge++
-			continue
+		r.Eligible += cnt
+		if bucket == "unknown" {
+			unknownAge += cnt
+		} else {
+			r.Counts[bucket] += cnt
 		}
-		ageDays := int(asOf.Sub(*it.created).Hours() / 24)
-		if ageDays < 0 {
-			ageDays = 0
-		}
-		r.Counts[bucketFor(ageDays)]++
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
 	r.exclude("unknown_age", unknownAge)
 	return r, nil
@@ -231,23 +273,39 @@ type resolutionMixProvider struct{}
 func (resolutionMixProvider) Metric() string { return MetricResolutionMix }
 
 func (resolutionMixProvider) Compute(s *Service, q Query) (*Result, error) {
-	issues, err := s.loadIssues(q.Projects)
+	sqlQ := `SELECT COALESCE(NULLIF(TRIM(resolution), ''), '(none)'), COUNT(*) FROM issues WHERE resolved IS NOT NULL AND TRIM(resolved) != ''`
+	args, where := projectFilter(q.Projects, "project")
+	sqlQ += where
+	if q.Range != nil {
+		if !q.Range.From.IsZero() {
+			sqlQ += ` AND resolved >= ?`
+			args = append(args, dbTime(q.Range.From))
+		}
+		if !q.Range.To.IsZero() {
+			sqlQ += ` AND resolved < ?`
+			args = append(args, dbTime(q.Range.To))
+		}
+	}
+	sqlQ += ` GROUP BY 1`
+	rows, err := s.db.ReadDB().Query(sqlQ, args...)
 	if err != nil {
 		return nil, err
 	}
+	defer rows.Close()
 	r := s.newResult(q)
 	r.Cohort = "resolved issues by resolution"
 	r.Counts = map[string]int{}
-	for _, it := range issues {
-		if it.resolved == nil || !q.Range.contains(*it.resolved) {
-			continue
+	for rows.Next() {
+		var res string
+		var cnt int
+		if err := rows.Scan(&res, &cnt); err != nil {
+			return nil, err
 		}
-		res := strings.TrimSpace(it.resolution)
-		if res == "" {
-			res = "(none)"
-		}
-		r.Counts[res]++
-		r.Eligible++
+		r.Counts[res] += cnt
+		r.Eligible += cnt
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
 	return r, nil
 }
@@ -264,40 +322,68 @@ func (ratioProvider) Compute(s *Service, q Query) (*Result, error) {
 	if !ok {
 		return nil, ErrRatioNotConfigured
 	}
-	issues, err := s.loadIssues(q.Projects)
-	if err != nil {
-		return nil, err
-	}
-
 	cohort := strings.TrimSpace(q.Cohort)
 	if cohort == "" {
 		cohort = ratioPol.Cohort
 	}
-	// The all-current cohort is illustrative and offered only when explicitly named.
 	if cohort != "created" && cohort != "completed" && cohort != "all" {
 		return nil, fmt.Errorf("metrics: ratio cohort %q must be created, completed, or all", cohort)
 	}
 
+	pArgs, where := projectFilter(q.Projects, "project")
+	sqlQ := `SELECT COALESCE(type, ''), COALESCE(resolution, ''), COUNT(*) FROM issues WHERE 1=1` + where
+	args := append([]any(nil), pArgs...)
+	switch cohort {
+	case "created":
+		sqlQ += ` AND created IS NOT NULL AND TRIM(created) != ''`
+		if q.Range != nil {
+			if !q.Range.From.IsZero() {
+				sqlQ += ` AND created >= ?`
+				args = append(args, dbTime(q.Range.From))
+			}
+			if !q.Range.To.IsZero() {
+				sqlQ += ` AND created < ?`
+				args = append(args, dbTime(q.Range.To))
+			}
+		}
+	case "completed":
+		sqlQ += ` AND resolved IS NOT NULL AND TRIM(resolved) != ''`
+		if q.Range != nil {
+			if !q.Range.From.IsZero() {
+				sqlQ += ` AND resolved >= ?`
+				args = append(args, dbTime(q.Range.From))
+			}
+			if !q.Range.To.IsZero() {
+				sqlQ += ` AND resolved < ?`
+				args = append(args, dbTime(q.Range.To))
+			}
+		}
+	}
+	sqlQ += ` GROUP BY 1, 2`
+	rows, err := s.db.ReadDB().Query(sqlQ, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
 	r := s.newResult(q)
 	classes := map[string]int{}
 	var eligible int
-	for _, it := range issues {
-		switch cohort {
-		case "created":
-			if !q.Range.contains(timeOrZero(it.created)) {
-				continue
-			}
-		case "completed":
-			if !s.issueDelivered(it) || !q.Range.contains(timeOrZero(it.resolved)) {
-				continue
-			}
-		case "all":
-			// every current issue
+	for rows.Next() {
+		var itype, res string
+		var cnt int
+		if err := rows.Scan(&itype, &res, &cnt); err != nil {
+			return nil, err
 		}
-		classes[s.pol.ClassForType(it.itype)]++
-		eligible++
+		if cohort == "completed" && s.pol.DoneResolutionsConfigured() && !s.pol.IsDoneResolution(res) {
+			continue
+		}
+		classes[s.pol.ClassForType(itype)] += cnt
+		eligible += cnt
 	}
-
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 	num := classes[ratioPol.Numerator]
 	den := classes[ratioPol.Denominator]
 	rr := &RatioResult{
@@ -336,27 +422,37 @@ type workloadProvider struct{}
 func (workloadProvider) Metric() string { return MetricWorkload }
 
 func (workloadProvider) Compute(s *Service, q Query) (*Result, error) {
-	issues, err := s.loadIssues(q.Projects)
+	sqlQ := `SELECT COALESCE(TRIM(assignee), ''), COALESCE(TRIM(status_category), ''), COUNT(*)
+	           FROM issues
+	          WHERE LOWER(TRIM(COALESCE(status_category, ''))) != 'done'`
+	args, where := projectFilter(q.Projects, "project")
+	sqlQ += where + ` GROUP BY 1, 2`
+	rows, err := s.db.ReadDB().Query(sqlQ, args...)
 	if err != nil {
 		return nil, err
 	}
+	defer rows.Close()
 	r := s.newResult(q)
 	r.Cohort = "open items by current assignee"
 	r.Counts = map[string]int{}
 	var unknownCategory int
-	for _, it := range issues {
-		if !isOpen(it) {
-			continue
+	for rows.Next() {
+		var owner, cat string
+		var cnt int
+		if err := rows.Scan(&owner, &cat, &cnt); err != nil {
+			return nil, err
 		}
-		owner := strings.TrimSpace(it.assignee)
 		if owner == "" || strings.EqualFold(owner, "unassigned") {
 			owner = unassigned
 		}
-		r.Counts[owner]++
-		r.Eligible++
-		if strings.TrimSpace(it.category) == "" {
-			unknownCategory++
+		r.Counts[owner] += cnt
+		r.Eligible += cnt
+		if cat == "" {
+			unknownCategory += cnt
 		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
 	if unknownCategory > 0 {
 		r.Counts["(unknown status category)"] = unknownCategory

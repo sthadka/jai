@@ -367,3 +367,59 @@ func TestIncremental_Over999Keys(t *testing.T) {
 		t.Errorf("IssueCount = %d, want %d", res.IssueCount, total)
 	}
 }
+
+// TestBuildAllStagedRowsInvisibleUntilSwap verifies that staged generation rows
+// written during BuildAll remain invisible to readers until the atomic
+// metrics_active_generation pointer swap commits.
+func TestBuildAllStagedRowsInvisibleUntilSwap(t *testing.T) {
+	database, store := newFactStore(t)
+	asOf := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
+	if err := database.UpsertIssue(&db.Issue{
+		ID: "1", Key: "STG-1", Project: "STG", Type: "Story", Summary: "S1",
+		Status: "In Progress", Created: "2026-02-01T00:00:00Z", Updated: "2026-02-02T00:00:00Z",
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	pol := CompilePolicy(&config.MetricsConfig{
+		StatusStages: map[string][]string{"todo": {"Backlog"}, "active": {"In Progress"}, "done": {"Done"}},
+		WIPStages:    []string{"active"},
+	})
+	b := NewBuilder(store, pol)
+	res1, err := b.BuildAll(asOf, nil)
+	if err != nil {
+		t.Fatalf("BuildAll 1: %v", err)
+	}
+	// Add a second issue and rebuild; inspect mid-build via afterBatch.
+	if err := database.UpsertIssue(&db.Issue{
+		ID: "2", Key: "STG-2", Project: "STG", Type: "Story", Summary: "S2",
+		Status: "In Progress", Created: "2026-02-03T00:00:00Z", Updated: "2026-02-04T00:00:00Z",
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	checked := false
+	b.afterBatch = func(stagedGen int64) {
+		checked = true
+		if stagedGen == res1.Generation {
+			t.Errorf("stagedGen == active gen %d", res1.Generation)
+		}
+		active, err := store.ActiveGeneration()
+		if err != nil || active == nil || active.Generation != res1.Generation {
+			t.Errorf("mid-build ActiveGeneration = %+v, err=%v; want gen %d", active, err, res1.Generation)
+		}
+		rows, err := store.FlowRows(nil)
+		if err != nil || len(rows) != 1 {
+			t.Errorf("mid-build FlowRows = %d (err=%v), want 1 (staged gen %d leaked!)", len(rows), err, stagedGen)
+		}
+	}
+	res2, err := b.BuildAll(asOf, nil)
+	if err != nil {
+		t.Fatalf("BuildAll 2: %v", err)
+	}
+	if !checked {
+		t.Fatalf("afterBatch hook did not run")
+	}
+	rows, err := store.FlowRows(nil)
+	if err != nil || len(rows) != 2 || res2.IssueCount != 2 {
+		t.Fatalf("post-swap FlowRows = %d (IssueCount=%d, err=%v), want 2", len(rows), res2.IssueCount, err)
+	}
+}

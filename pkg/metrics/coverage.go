@@ -264,8 +264,9 @@ func ReportCoverage(database db.Store, projects []string, pol *Policy, cfg *conf
 	q := `
 		SELECT i.key, i.project, i.status, i.status_category, i.type, i.updated,
 		       i.changelog_synced_at, i.story_points,
-		       EXISTS(SELECT 1 FROM changelog c WHERE c.issue_key = i.key) AS has_cl
-		FROM issues i`
+		       CASE WHEN cl.issue_key IS NOT NULL THEN 1 ELSE 0 END AS has_cl
+		FROM issues i
+		LEFT JOIN (SELECT DISTINCT issue_key FROM changelog) cl ON cl.issue_key = i.key`
 	var args []any
 	if len(projects) > 0 {
 		ph := make([]string, len(projects))
@@ -426,7 +427,10 @@ func parseDBTime(s string) time.Time {
 					if h, ok := parseDigits2(s[11:13]); ok && h <= 23 {
 						if mi, ok := parseDigits2(s[14:16]); ok && mi <= 59 {
 							if sec, ok := parseDigits2(s[17:19]); ok && sec <= 59 {
-								return time.Date(y, time.Month(mo), d, h, mi, sec, 0, time.UTC)
+								t := time.Date(y, time.Month(mo), d, h, mi, sec, 0, time.UTC)
+								if t.Year() == y && int(t.Month()) == mo && t.Day() == d {
+									return t
+								}
 							}
 						}
 					}

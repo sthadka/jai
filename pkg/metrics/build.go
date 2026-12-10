@@ -34,6 +34,7 @@ type Builder struct {
 	// cross-process read -> activate window (lost-update regression); production leaves
 	// it nil.
 	afterRead func()
+	afterBatch func(gen int64)
 }
 
 // NewBuilder binds a Builder to a store and a compiled policy, using the default
@@ -260,7 +261,7 @@ func (b *Builder) BuildAll(asOf time.Time, projects []string) (*BuildResult, err
 }
 
 func (b *Builder) buildLocked(asOf time.Time, projects []string) (*BuildResult, error) {
-	sources, watermark, err := b.loadSources(projects, nil)
+	allKeys, err := b.loadIssueKeys(projects)
 	if err != nil {
 		return nil, err
 	}
@@ -278,7 +279,7 @@ func (b *Builder) buildLocked(asOf time.Time, projects []string) (*BuildResult, 
 	res, err := genTx.Exec(
 		`INSERT INTO metrics_generation (fingerprint, scope, built_at, source_watermark, issue_count)
 		 VALUES (?, ?, ?, ?, ?)`,
-		b.pol.Fingerprint(), strings.Join(projects, ","), dbTime(builtAt), dbTimePtr(watermark), len(sources),
+		b.pol.Fingerprint(), strings.Join(projects, ","), dbTime(builtAt), nil, len(allKeys),
 	)
 	if err != nil {
 		_ = genTx.Rollback()
@@ -297,13 +298,20 @@ func (b *Builder) buildLocked(asOf time.Time, projects []string) (*BuildResult, 
 		_ = b.deleteGenerationChunked(gen)
 	}
 
-	// Step 2: replay and write staged facts in bounded 5,000-issue batches so
+	// Step 2: load, replay, and write staged facts in bounded 5,000-issue batches so
 	// peak RAM stays bounded and staged rows remain invisible until activation.
 	const buildBatchSize = 5000
 	intervalCount := 0
-	for i := 0; i < len(sources); i += buildBatchSize {
-		end := min(i+buildBatchSize, len(sources))
-		staged, err := b.replaySources(sources[i:end], asOf)
+	var watermark *time.Time
+	for i := 0; i < len(allKeys); i += buildBatchSize {
+		end := min(i+buildBatchSize, len(allKeys))
+		sources, batchWM, err := b.loadSources(projects, allKeys[i:end])
+		if err != nil {
+			cleanupStaged()
+			return nil, err
+		}
+		watermark = maxTimePtr(watermark, batchWM)
+		staged, err := b.replaySources(sources, asOf)
 		if err != nil {
 			cleanupStaged()
 			return nil, err
@@ -313,13 +321,21 @@ func (b *Builder) buildLocked(asOf time.Time, projects []string) (*BuildResult, 
 			return nil, err
 		}
 		intervalCount += len(staged.intervals)
+		if b.afterBatch != nil {
+			b.afterBatch(gen)
+		}
 	}
 
-	// Step 3: atomic publication via active-generation pointer swap.
+	// Step 3: update final watermark + atomic publication via active-generation pointer swap.
 	actTx, err := b.store.db.Begin()
 	if err != nil {
 		cleanupStaged()
 		return nil, err
+	}
+	if _, err := actTx.Exec(`UPDATE metrics_generation SET source_watermark = ? WHERE generation = ?`, dbTimePtr(watermark), gen); err != nil {
+		_ = actTx.Rollback()
+		cleanupStaged()
+		return nil, fmt.Errorf("update generation watermark: %w", err)
 	}
 	if _, err := actTx.Exec(`UPDATE metrics_active_generation SET generation = ? WHERE id = 1`, gen); err != nil {
 		_ = actTx.Rollback()
@@ -338,7 +354,7 @@ func (b *Builder) buildLocked(asOf time.Time, projects []string) (*BuildResult, 
 
 	return &BuildResult{
 		Generation:      gen,
-		IssueCount:      len(sources),
+		IssueCount:      len(allKeys),
 		IntervalCount:   intervalCount,
 		Fingerprint:     b.pol.Fingerprint(),
 		BuiltAt:         builtAt,
@@ -346,6 +362,33 @@ func (b *Builder) buildLocked(asOf time.Time, projects []string) (*BuildResult, 
 	}, nil
 }
 
+func (b *Builder) loadIssueKeys(projects []string) ([]string, error) {
+	q := `SELECT key FROM issues`
+	var args []any
+	if len(projects) > 0 {
+		ph := make([]string, len(projects))
+		for i, p := range projects {
+			ph[i] = "?"
+			args = append(args, p)
+		}
+		q += " WHERE project IN (" + strings.Join(ph, ", ") + ")"
+	}
+	q += " ORDER BY key"
+	rows, err := b.store.db.ReadDB().Query(q, args...)
+	if err != nil {
+		return nil, fmt.Errorf("load issue keys: %w", err)
+	}
+	defer rows.Close()
+	var keys []string
+	for rows.Next() {
+		var k string
+		if err := rows.Scan(&k); err != nil {
+			return nil, err
+		}
+		keys = append(keys, k)
+	}
+	return keys, rows.Err()
+}
 // deleteGenerationChunked removes all rows belonging to gen in 5,000-row
 // transactions so SQLite never holds a long exclusive write lock during cleanup.
 func (b *Builder) deleteGenerationChunked(gen int64) error {
