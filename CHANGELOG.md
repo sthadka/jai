@@ -1,5 +1,50 @@
 # Changelog
 
+## [8.0.0](https://github.com/sthadka/jai/compare/v7.1.0...v8.0.0) (2026-12-10)
+
+
+### ⚠ BREAKING CHANGES
+
+* Module path bumped to github.com/sthadka/jai/v8; TUI removed (cmd/jai/tui, internal/tui, HierarchyConfig, DetailConfig, ColorRule); adds ExecuteContext/QueryEachContext, ComputeContext, AcquireLockContext, streaming WriteCSV/WriteTSV, OpenWithOptions with lazy readDB, and 500-row MCP resource caps.
+* removes the `jai tui` subcommand and `internal/tui` package. Drops bubbletea, bubbles, lipgloss, and 20 transitive dependencies (go.mod 37 -> 14 modules, binary 19 MB -> 18.4 MB).
+
+### Features
+
+* bump module to v8 with context propagation, streaming query/output, MCP caps, and OpenWithOptions ([62ba17a](https://github.com/sthadka/jai/commit/62ba17a76569be1f25b9ce5c4b9f44e40419a2c6))
+* remove unused TUI and charmbracelet dependencies ([90de8dc](https://github.com/sthadka/jai/commit/90de8dc4c0871da7b73a7ad66358566f171ac31c))
+
+
+### Bug Fixes
+
+* **cli:** remove dead bgWorker and add hanging-Jira negative-boundary tests ([fbbe6c7](https://github.com/sthadka/jai/commit/fbbe6c7c37678256b299ea818c76c9973e6b7310))
+* **dashboard:** fix timeout pipe race, deep-copy embedded specs, add e2e cache tests ([5f89936](https://github.com/sthadka/jai/commit/5f899368a3f201fa03d26a417180f221ee1a5834))
+* **jira,sync:** FlexID attachment IDs, shared-builder ADFToMarkdown depth guard, user extraction, and bundle tests ([7482a31](https://github.com/sthadka/jai/commit/7482a31dd74678de642360fb6e5b67b1e83ffc5f))
+* **jira,sync:** parallel bulk iterators, cancel-safe pipeline, text fast path, and streaming tests ([47cc82c](https://github.com/sthadka/jai/commit/47cc82cf0384bdaa93e573d5621542bb152e9a77))
+* **jira,sync:** preserve incremental HWM on cancel and yield ctx.Err() in parallel bulk iterators ([8b50394](https://github.com/sthadka/jai/commit/8b5039456838f19ba8efce23b9b3a6596c0f44d1))
+* **metrics:** SQL snapshot aggregations, bounded DuckDB pool, batched loadSources, and staged invisibility test ([1082343](https://github.com/sthadka/jai/commit/108234391bdee651c86b3baef82ddb8e791e030c))
+* **store,cli,mcp:** preserve deps cycle back-edge, filter IsColumn in batched UPDATE, fix attachment_count default ([c6f4744](https://github.com/sthadka/jai/commit/c6f4744152d8e1a2e33b8e3fa6bf33610337eab2))
+* **store,jql,cli:** add changelog to_value index, UpsertUser consumer, and v28/JQL/resolver tests ([cf43775](https://github.com/sthadka/jai/commit/cf437759bd0c88a42be8871139e2857c1ab0587a))
+* **store,sync,cli:** wire UpsertUsersBatch in sync, make changelog index covering, test v27-&gt;v28 upgrade ([e9eb2d2](https://github.com/sthadka/jai/commit/e9eb2d27d80fa53d5af7d4aff48fae644e8a392a))
+* **test:** isolate TestRunAutoSyncNonBlockingSkipsNetwork and synchronize changelog streaming test ([7d59d57](https://github.com/sthadka/jai/commit/7d59d5749a01883422b4f72e38751d8750507e09))
+
+
+### Performance
+
+* **cli,mcp:** remove blocking VerifyAuth on CLI reads and async MCP startup ([23b6a59](https://github.com/sthadka/jai/commit/23b6a596085abb83a3a1c4b631a6bb1e72096b00))
+* **dashboard:** respawn DuckDB on timeout, bound stderr, add generation LRU cache ([fc226b9](https://github.com/sthadka/jai/commit/fc226b9b1391e19999e644315d0726d9b016a415))
+* **jira,sync:** HTTP keep-alive, cooperative 429, streaming bulk, pipelined sync, and column reconcile ([fd51348](https://github.com/sthadka/jai/commit/fd5134851368764e4dbf06c9ea1a7e368837ab57))
+* **jira,sync:** single-pass DenormalizeBundle, FlexID, fast ADF, goldmark singleton ([a664cd9](https://github.com/sthadka/jai/commit/a664cd909f448bfcd1a6f693f5a46e699ff6a520))
+* **metrics:** single-pass monthly percentiles, fast parseDBTime, JOIN ActiveGeneration, batched BuildAll, and ISO pushdown ([8de1883](https://github.com/sthadka/jai/commit/8de1883add0f420ea281bd021f354a8f9c82db65))
+* **metrics:** sweep-line CFD/WIP, binary-search IntervalIndex, persisted flow_occupancy ([9d7fdb3](https://github.com/sthadka/jai/commit/9d7fdb3f663e4172a2ed4c61ef1011acca3124c9))
+* **store,cli,mcp:** eliminate N+1 queries/writes, rewrite snippets, consolidate UpsertIssueBundleTx ([bb7b049](https://github.com/sthadka/jai/commit/bb7b0494d7767b74fcaa4b6d63ec4ab3da67bc3c))
+* **store,jql:** ship migration v28, index-friendly JQL SQL, and users lookup ([2337a98](https://github.com/sthadka/jai/commit/2337a9825dbda51d01931dc30f425afdc955d5bd))
+* **store:** scope DeleteIssuesTx fact deletes by generation and fix GetIssuesSummaryByIDs N+1 ([e59d213](https://github.com/sthadka/jai/commit/e59d2137782640a83bb899558bb1c0036ceeb1f8))
+
+
+### Documentation
+
+* add performance assessment report and optimization plan ([56d6aca](https://github.com/sthadka/jai/commit/56d6aca305a58dad531a98dddd2c3b2c211518bc))
+
 ## [7.1.0](https://github.com/sthadka/jai/compare/v7.0.1...v7.1.0) (2026-12-09)
 
 
