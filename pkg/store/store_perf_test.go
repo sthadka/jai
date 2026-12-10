@@ -1,0 +1,114 @@
+package store
+
+import (
+	"testing"
+)
+
+func TestDeleteIssuesTx_RemovesAllGenerationsAndHandlesEmptyGenerations(t *testing.T) {
+	db := openTestDB(t)
+
+	// 1. Empty metrics_generation table: DeleteIssuesTx must succeed without error.
+	if err := db.UpsertIssue(&Issue{ID: "1", Key: "ENG-1", Project: "ENG", Summary: "S1"}, nil); err != nil {
+		t.Fatalf("UpsertIssue ENG-1: %v", err)
+	}
+	n, err := db.DeleteIssuesTx([]string{"ENG-1"})
+	if err != nil {
+		t.Fatalf("DeleteIssuesTx with empty metrics_generation: %v", err)
+	}
+	if n != 1 {
+		t.Fatalf("deleted = %d, want 1", n)
+	}
+
+	// 2. Active (gen 2) + obsolete (gen 1) generations: deleting ENG-2 must
+	// remove its rows across BOTH generations while preserving ENG-3.
+	for _, iss := range []*Issue{
+		{ID: "2", Key: "ENG-2", Project: "ENG", Summary: "S2"},
+		{ID: "3", Key: "ENG-3", Project: "ENG", Summary: "S3"},
+	} {
+		if err := db.UpsertIssue(iss, nil); err != nil {
+			t.Fatalf("UpsertIssue %s: %v", iss.Key, err)
+		}
+	}
+	for _, stmt := range []string{
+		`INSERT INTO metrics_generation (generation, fingerprint, built_at, issue_count) VALUES (1, 'fp1', '2025-01-01T00:00:00Z', 2)`,
+		`INSERT INTO metrics_generation (generation, fingerprint, built_at, issue_count) VALUES (2, 'fp2', '2025-02-01T00:00:00Z', 2)`,
+		`UPDATE metrics_active_generation SET generation = 2 WHERE id = 1`,
+		`INSERT INTO fact_field_interval (generation, issue_key, project, field, seq, value, stage, entered_at) VALUES (1, 'ENG-2', 'ENG', 'status', 0, 'Open', 'todo', '2025-01-01T00:00:00Z')`,
+		`INSERT INTO fact_field_interval (generation, issue_key, project, field, seq, value, stage, entered_at) VALUES (2, 'ENG-2', 'ENG', 'status', 0, 'Open', 'todo', '2025-01-01T00:00:00Z')`,
+		`INSERT INTO fact_field_interval (generation, issue_key, project, field, seq, value, stage, entered_at) VALUES (2, 'ENG-3', 'ENG', 'status', 0, 'Open', 'todo', '2025-01-01T00:00:00Z')`,
+		`INSERT INTO fact_issue_flow (generation, issue_key, project) VALUES (1, 'ENG-2', 'ENG')`,
+		`INSERT INTO fact_issue_flow (generation, issue_key, project) VALUES (2, 'ENG-2', 'ENG')`,
+		`INSERT INTO fact_issue_flow (generation, issue_key, project) VALUES (2, 'ENG-3', 'ENG')`,
+		`INSERT INTO fact_issue_membership (generation, issue_key, project, dimension, seq, member_name, entered_at) VALUES (1, 'ENG-2', 'ENG', 'labels', 0, 'perf', '2025-01-01T00:00:00Z')`,
+		`INSERT INTO fact_issue_membership (generation, issue_key, project, dimension, seq, member_name, entered_at) VALUES (2, 'ENG-2', 'ENG', 'labels', 0, 'perf', '2025-01-01T00:00:00Z')`,
+		`INSERT INTO fact_issue_membership (generation, issue_key, project, dimension, seq, member_name, entered_at) VALUES (2, 'ENG-3', 'ENG', 'labels', 0, 'perf', '2025-01-01T00:00:00Z')`,
+	} {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatalf("seed %q: %v", stmt, err)
+		}
+	}
+
+	if _, err := db.DeleteIssuesTx([]string{"ENG-2"}); err != nil {
+		t.Fatalf("DeleteIssuesTx ENG-2: %v", err)
+	}
+
+	for _, tbl := range []string{"fact_field_interval", "fact_issue_flow", "fact_issue_membership"} {
+		var eng2Cnt, eng3Cnt int
+		if err := db.ReadDB().QueryRow(`SELECT COUNT(*) FROM ` + tbl + ` WHERE issue_key = 'ENG-2'`).Scan(&eng2Cnt); err != nil {
+			t.Fatalf("count %s ENG-2: %v", tbl, err)
+		}
+		if err := db.ReadDB().QueryRow(`SELECT COUNT(*) FROM ` + tbl + ` WHERE issue_key = 'ENG-3'`).Scan(&eng3Cnt); err != nil {
+			t.Fatalf("count %s ENG-3: %v", tbl, err)
+		}
+		if eng2Cnt != 0 {
+			t.Errorf("%s still has %d rows for deleted ENG-2 across generations", tbl, eng2Cnt)
+		}
+		if eng3Cnt != 1 {
+			t.Errorf("%s has %d rows for surviving ENG-3, want 1", tbl, eng3Cnt)
+		}
+	}
+}
+
+func TestGetIssuesSummaryByIDs_MatchesGetIssueSummaryCustomFields(t *testing.T) {
+	db := openTestDB(t)
+	if err := db.UpsertFieldMapping(&FieldMapping{JiraID: "customfield_20001", JiraName: "Promoted", Name: "promoted_col", Type: "text", IsCustom: true}); err != nil {
+		t.Fatalf("UpsertFieldMapping promoted: %v", err)
+	}
+	if err := db.PromoteField("customfield_20001", "promoted_col", "TEXT"); err != nil {
+		t.Fatalf("PromoteField: %v", err)
+	}
+	if err := db.UpsertFieldMapping(&FieldMapping{JiraID: "customfield_20002", JiraName: "Sparse", Name: "sparse_field", Type: "text", IsCustom: true}); err != nil {
+		t.Fatalf("UpsertFieldMapping sparse: %v", err)
+	}
+
+	if err := db.UpsertIssue(
+		&Issue{ID: "9001", Key: "ENG-9001", Project: "ENG", Summary: "Custom fields test"},
+		map[string]any{
+			"promoted_col":  "p-val",
+			"custom_fields": `{"customfield_20002":"s-val"}`,
+		},
+	); err != nil {
+		t.Fatalf("UpsertIssue: %v", err)
+	}
+
+	single, err := db.GetIssueSummary("ENG-9001")
+	if err != nil {
+		t.Fatalf("GetIssueSummary: %v", err)
+	}
+	batch, err := db.GetIssuesSummaryByIDs([]string{"9001"})
+	if err != nil {
+		t.Fatalf("GetIssuesSummaryByIDs: %v", err)
+	}
+	got := batch["9001"]
+	if got == nil {
+		t.Fatal("missing 9001 from GetIssuesSummaryByIDs")
+	}
+	for _, field := range []string{"promoted_col", "sparse_field"} {
+		if got[field] != single[field] {
+			t.Errorf("field %q: batch=%v single=%v", field, got[field], single[field])
+		}
+	}
+	if _, hasRaw := got["custom_fields"]; hasRaw {
+		t.Error("custom_fields raw JSON key must be stripped")
+	}
+}

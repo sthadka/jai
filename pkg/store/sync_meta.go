@@ -233,10 +233,36 @@ func (db *DB) DeleteIssuesTx(keys []string) (int64, error) {
 		"attachments",
 		"issue_blobs",
 		"pending_changes",
+	}
+	factTables := []string{
 		"fact_field_interval",
 		"fact_issue_flow",
 		"fact_issue_membership",
 	}
+
+	// Load existing metrics_generation IDs once so fact-table deletes use
+	// WHERE generation IN (...) AND issue_key IN (...) and hit the (generation, issue_key) PKs.
+	var genArgs []any
+	var genPlaceholders []string
+	genRows, err := tx.Query(`SELECT generation FROM metrics_generation`)
+	if err != nil {
+		return 0, err
+	}
+	for genRows.Next() {
+		var g int64
+		if err := genRows.Scan(&g); err != nil {
+			genRows.Close()
+			return 0, err
+		}
+		genArgs = append(genArgs, g)
+		genPlaceholders = append(genPlaceholders, "?")
+	}
+	if err := genRows.Err(); err != nil {
+		genRows.Close()
+		return 0, err
+	}
+	genRows.Close()
+	genIn := strings.Join(genPlaceholders, ",")
 
 	for i := 0; i < len(keys); i += chunkSize {
 		end := i + chunkSize
@@ -271,7 +297,22 @@ func (db *DB) DeleteIssuesTx(keys []string) (int64, error) {
 				return 0, err
 			}
 		}
-
+		if len(genArgs) > 0 {
+			factArgs := make([]any, 0, len(genArgs)+len(args))
+			factArgs = append(factArgs, genArgs...)
+			factArgs = append(factArgs, args...)
+			for _, table := range factTables {
+				if _, err := tx.Exec(`DELETE FROM `+table+` WHERE generation IN (`+genIn+`) AND issue_key IN (`+in+`)`, factArgs...); err != nil {
+					return 0, err
+				}
+			}
+		} else {
+			for _, table := range factTables {
+				if _, err := tx.Exec(`DELETE FROM `+table+` WHERE issue_key IN (`+in+`)`, args...); err != nil {
+					return 0, err
+				}
+			}
+		}
 		res, err := tx.Exec(`DELETE FROM issues WHERE key IN (`+in+`)`, args...)
 		if err != nil {
 			return 0, err

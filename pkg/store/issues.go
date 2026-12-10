@@ -648,6 +648,13 @@ func (db *DB) GetIssue(key string) (map[string]interface{}, error) {
 // way whether it lives in a typed column or JSON. The raw custom_fields entry is
 // dropped from the returned map.
 func (db *DB) mergeCustomFields(result map[string]interface{}) error {
+	return db.mergeCustomFieldsWithMap(result, nil)
+}
+
+// mergeCustomFieldsWithMap expands custom_fields JSON using an optional
+// pre-loaded jira_id -> name map. When preloaded is nil, only the IDs present
+// in this row are queried from field_map.
+func (db *DB) mergeCustomFieldsWithMap(result map[string]interface{}, preloaded map[string]string) error {
 	raw, ok := result["custom_fields"]
 	delete(result, "custom_fields")
 	if !ok || raw == nil {
@@ -672,13 +679,17 @@ func (db *DB) mergeCustomFields(result map[string]interface{}) error {
 	if len(fields) == 0 {
 		return nil
 	}
-	ids := make([]string, 0, len(fields))
-	for id := range fields {
-		ids = append(ids, id)
-	}
-	names, err := db.fieldNamesByJiraID(ids)
-	if err != nil {
-		return err
+	names := preloaded
+	if names == nil {
+		ids := make([]string, 0, len(fields))
+		for id := range fields {
+			ids = append(ids, id)
+		}
+		var err error
+		names, err = db.fieldNamesByJiraID(ids)
+		if err != nil {
+			return err
+		}
 	}
 	for id, val := range fields {
 		name := names[id]
@@ -690,6 +701,23 @@ func (db *DB) mergeCustomFields(result map[string]interface{}) error {
 		}
 	}
 	return nil
+}
+
+func (db *DB) allFieldNamesByJiraID() (map[string]string, error) {
+	rows, err := db.ReadDB().Query(`SELECT jira_id, name FROM field_map`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	m := make(map[string]string)
+	for rows.Next() {
+		var jid, name string
+		if err := rows.Scan(&jid, &name); err != nil {
+			return nil, err
+		}
+		m[jid] = name
+	}
+	return m, rows.Err()
 }
 
 // fieldNamesByJiraID returns jira_id → field name for the given ids.
@@ -872,6 +900,10 @@ func (db *DB) GetIssuesSummaryByIDs(ids []string) (map[string]map[string]interfa
 	if err != nil {
 		return nil, err
 	}
+	fieldNames, err := db.allFieldNamesByJiraID()
+	if err != nil {
+		return nil, err
+	}
 	selectList := strings.Join(selCols, ", ")
 	const chunkSize = 500
 	for i := 0; i < len(ids); i += chunkSize {
@@ -895,9 +927,9 @@ func (db *DB) GetIssuesSummaryByIDs(ids []string) (map[string]map[string]interfa
 			rows.Close()
 			return nil, err
 		}
+		ptrs := make([]interface{}, len(cols))
 		for rows.Next() {
 			vals := make([]interface{}, len(cols))
-			ptrs := make([]interface{}, len(cols))
 			for j := range vals {
 				ptrs[j] = &vals[j]
 			}
@@ -909,7 +941,7 @@ func (db *DB) GetIssuesSummaryByIDs(ids []string) (map[string]map[string]interfa
 			for j, c := range cols {
 				res[c] = vals[j]
 			}
-			if err := db.mergeCustomFields(res); err != nil {
+			if err := db.mergeCustomFieldsWithMap(res, fieldNames); err != nil {
 				rows.Close()
 				return nil, err
 			}
