@@ -546,15 +546,20 @@ func (c *Client) BulkFetchChangelogsIter(ctx context.Context, keys []string, opt
 			close(results)
 		}()
 
+		stopped := false
 		for res := range results {
 			if res.err != nil {
 				yield(nil, res.err)
 				return
 			}
 			if !yield(res.entries, nil) {
+				stopped = true
 				cancel()
 				return
 			}
+		}
+		if !stopped && ctx.Err() != nil {
+			yield(nil, ctx.Err())
 		}
 	}
 }
