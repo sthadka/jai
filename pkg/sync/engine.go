@@ -713,6 +713,26 @@ func (e *Engine) syncSource(ctx context.Context, src config.SyncSource, full, re
 					touchedKeys = append(touchedKeys, b.Issue.Key)
 				}
 			}
+			if us, ok := e.db.(db.UserBatchStore); ok {
+				var pageUsers []db.User
+				for _, apiIssue := range page {
+					var f struct {
+						Assignee *jira.User `json:"assignee"`
+						Reporter *jira.User `json:"reporter"`
+						Creator  *jira.User `json:"creator"`
+					}
+					if json.Unmarshal(apiIssue.Fields, &f) == nil {
+						for _, u := range []*jira.User{f.Assignee, f.Reporter, f.Creator} {
+							if u != nil && u.AccountID != "" && u.DisplayName != "" {
+								pageUsers = append(pageUsers, db.User{AccountID: u.AccountID, DisplayName: u.DisplayName, Email: u.EmailAddress})
+							}
+						}
+					}
+				}
+				if len(pageUsers) > 0 {
+					_ = us.UpsertUsersBatch(ctx, pageUsers)
+				}
+			}
 		}
 		// Save cursor after each completed page so a restart can skip ahead.
 		if full && lastUpdated != "" {
