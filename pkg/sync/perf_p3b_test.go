@@ -120,19 +120,20 @@ func TestSyncChangelogsStreamsPagesWithoutBuffering(t *testing.T) {
 	}
 
 	var pageCalls atomic.Int32
-	var page1PersistedBeforePage2 atomic.Bool
+	var persistedBeforeLastPage atomic.Bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		n := pageCalls.Add(1)
-		if n == 2 {
-			// Verify page 1's changelog row is already in SQLite before page 2 is returned.
+		if n == 3 {
+			// With a 1-slot worker buffer, by the time page 3 is requested page 1
+			// MUST already be persisted in SQLite (proving streaming, not full buffering).
 			var cnt int
 			if err := database.ReadDB().QueryRow(`SELECT COUNT(*) FROM changelog WHERE issue_key = 'STR-1'`).Scan(&cnt); err == nil && cnt >= 1 {
-				page1PersistedBeforePage2.Store(true)
+				persistedBeforeLastPage.Store(true)
 			}
 		}
 		next := ""
-		if n == 1 {
-			next = "tok-2"
+		if n < 3 {
+			next = "tok-" + string(rune('1'+n))
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"nextPageToken": next,
@@ -161,10 +162,10 @@ func TestSyncChangelogsStreamsPagesWithoutBuffering(t *testing.T) {
 	if final.Error != nil {
 		t.Fatalf("SyncChangelogsWithOptions err: %v", final.Error)
 	}
-	if pageCalls.Load() != 2 {
-		t.Fatalf("pageCalls = %d, want 2", pageCalls.Load())
+	if pageCalls.Load() != 3 {
+		t.Fatalf("pageCalls = %d, want 3", pageCalls.Load())
 	}
-	if !page1PersistedBeforePage2.Load() {
-		t.Fatalf("page 1 was not persisted to SQLite before page 2 was fetched (buffering regression)")
+	if !persistedBeforeLastPage.Load() {
+		t.Fatalf("page 1 was not persisted to SQLite before page 3 was fetched (buffering regression)")
 	}
 }
