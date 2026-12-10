@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/sthadka/jai/v7/pkg/config"
+	"sync"
 	"github.com/sthadka/jai/v7/pkg/jira"
 	db "github.com/sthadka/jai/v7/pkg/store"
 )
@@ -51,8 +52,61 @@ func (e *Engine) SyncDevInfo(ctx context.Context, src config.SyncSource) {
 		}
 	}
 	rows.Close()
-	// Batch fetch dev info for issues and flush in bounded transactions.
+	if len(issues) == 0 {
+		return
+	}
+	// Parallelize dev-info fetches across e.concurrency() workers and flush
+	// results in bounded transactions on a single writer goroutine.
 	const flushBatchSize = 50
+	workers := e.concurrency()
+	if workers < 1 {
+		workers = 1
+	}
+	if workers > len(issues) {
+		workers = len(issues)
+	}
+	jobs := make(chan issueInfo, workers*2)
+	results := make(chan db.DevLinksBatchItem, flushBatchSize)
+
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for issue := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+				devInfo, err := e.client.GetDevInfo(ctx, issue.id)
+				if err != nil {
+					continue
+				}
+				links := extractDevLinks(issue.key, devInfo)
+				if len(links) > 0 {
+					select {
+					case results <- db.DevLinksBatchItem{IssueKey: issue.key, Links: links}:
+					case <-ctx.Done():
+						return
+					}
+				}
+			}
+		}()
+	}
+	go func() {
+		defer close(jobs)
+		for _, issue := range issues {
+			select {
+			case jobs <- issue:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	go func() {
+		wg.Wait()
+		close(results)
+	}()
+
 	var pending []db.DevLinksBatchItem
 	flush := func() {
 		if len(pending) == 0 {
@@ -69,19 +123,10 @@ func (e *Engine) SyncDevInfo(ctx context.Context, src config.SyncSource) {
 		}
 		pending = pending[:0]
 	}
-	for _, issue := range issues {
-		devInfo, err := e.client.GetDevInfo(ctx, issue.id)
-		if err != nil {
-			// Non-fatal: skip this issue and continue.
-			continue
-		}
-
-		links := extractDevLinks(issue.key, devInfo)
-		if len(links) > 0 {
-			pending = append(pending, db.DevLinksBatchItem{IssueKey: issue.key, Links: links})
-			if len(pending) >= flushBatchSize {
-				flush()
-			}
+	for item := range results {
+		pending = append(pending, item)
+		if len(pending) >= flushBatchSize {
+			flush()
 		}
 	}
 	flush()

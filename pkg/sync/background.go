@@ -22,6 +22,7 @@ type BackgroundWorker struct {
 	mu                 sync.Mutex
 	lastSync           time.Time
 	lastFieldDiscovery time.Time
+	lastPrioritySync   time.Time
 	syncing            bool
 	cancel             context.CancelFunc
 }
@@ -91,6 +92,7 @@ func (w *BackgroundWorker) runSync(ctx context.Context) {
 	w.mu.Lock()
 	w.syncing = true
 	lastDiscover := w.lastFieldDiscovery
+	lastPrio := w.lastPrioritySync
 	w.mu.Unlock()
 
 	err := w.engine.VerifyAuthIfStale(ctx, w.verifyTTL())
@@ -108,10 +110,15 @@ func (w *BackgroundWorker) runSync(ctx context.Context) {
 			}
 		}
 		// Priority ranks drive JQL ORDER BY priority and the dashboard; refresh
-		// independently of field discovery so a transient failure retries on the
-		// next tick instead of silently pinning stale ranks for its lifetime.
-		if perr := w.engine.SyncPriorities(ctx); perr != nil {
-			w.engine.warnf("warning: background priority sync failed: %v\n", perr)
+		// on first run, after prior failure, or once per hour.
+		if lastPrio.IsZero() || time.Since(lastPrio) >= defaultBackgroundFieldRefreshTTL {
+			if perr := w.engine.SyncPriorities(ctx); perr != nil {
+				w.engine.warnf("warning: background priority sync failed: %v\n", perr)
+			} else {
+				w.mu.Lock()
+				w.lastPrioritySync = time.Now()
+				w.mu.Unlock()
+			}
 		}
 		ch, err = w.engine.Sync(ctx, false, false, "")
 	}

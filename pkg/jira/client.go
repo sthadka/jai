@@ -6,11 +6,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"iter"
 	"math"
 	"math/rand/v2"
 	"net/http"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/time/rate"
@@ -80,6 +82,77 @@ type Client struct {
 	httpClient *http.Client
 	limiter    RateLimiter
 	rlObserver RateLimitObserver
+	pauseUntil atomic.Int64 // UnixNano deadline shared across concurrent workers on 429
+}
+
+const maxRetryAfterWait = 60 * time.Second
+
+// defaultTransport clones http.DefaultTransport with higher per-host idle
+// concurrency and a bounded response header timeout.
+func defaultTransport() *http.Transport {
+	if dt, ok := http.DefaultTransport.(*http.Transport); ok {
+		t := dt.Clone()
+		t.MaxIdleConnsPerHost = 32
+		t.ResponseHeaderTimeout = 30 * time.Second
+		return t
+	}
+	return &http.Transport{
+		MaxIdleConns:          100,
+		MaxIdleConnsPerHost:   32,
+		IdleConnTimeout:       90 * time.Second,
+		ResponseHeaderTimeout: 30 * time.Second,
+	}
+}
+
+// drainAndClose drains up to 64 KiB of unread response body so Go's HTTP
+// transport can reuse the underlying TCP/TLS keep-alive connection.
+func drainAndClose(rc io.ReadCloser) {
+	if rc == nil {
+		return
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(rc, 64*1024))
+	_ = rc.Close()
+}
+
+func (c *Client) waitForPause(ctx context.Context) error {
+	until := c.pauseUntil.Load()
+	if until <= 0 {
+		return nil
+	}
+	rem := time.Until(time.Unix(0, until))
+	if rem <= 0 {
+		return nil
+	}
+	if rem > maxRetryAfterWait {
+		rem = maxRetryAfterWait
+	}
+	timer := time.NewTimer(rem)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func (c *Client) setPause(wait time.Duration) {
+	if wait <= 0 {
+		return
+	}
+	if wait > maxRetryAfterWait {
+		wait = maxRetryAfterWait
+	}
+	target := time.Now().Add(wait).UnixNano()
+	for {
+		cur := c.pauseUntil.Load()
+		if cur >= target {
+			return
+		}
+		if c.pauseUntil.CompareAndSwap(cur, target) {
+			return
+		}
+	}
 }
 
 // New creates a Jira client authenticated with HTTP Basic auth (email + API
@@ -91,6 +164,7 @@ func New(baseURL, email, token string, ratePerSec float64, opts ...ClientOption)
 		Transport: &BasicAuthTransport{
 			Email:    email,
 			APIToken: token,
+			Base:     defaultTransport(),
 		},
 	}
 	return NewWithClient(baseURL, httpClient, ratePerSec, opts...)
@@ -150,6 +224,10 @@ func (c *Client) doRequest(ctx context.Context, method, path string, body []byte
 		}
 		skipBackoff = false
 
+		// Respect any cooperative 429 pause set by a sibling worker.
+		if err := c.waitForPause(ctx); err != nil {
+			return nil, err
+		}
 		// Wait for rate limiter.
 		if err := c.limiter.Wait(ctx); err != nil {
 			return nil, err
@@ -176,7 +254,7 @@ func (c *Client) doRequest(ctx context.Context, method, path string, body []byte
 
 		// Retry on 429 (respect Retry-After without stacking exponential backoff) and 5xx.
 		if resp.StatusCode == http.StatusTooManyRequests {
-			resp.Body.Close()
+			drainAndClose(resp.Body)
 			lastErr = fmt.Errorf("rate limited (429)")
 			if attempt == maxRetries {
 				break
@@ -189,11 +267,13 @@ func (c *Client) doRequest(ctx context.Context, method, path string, body []byte
 			} else if info.ResetAfter > 0 {
 				wait = info.ResetAfter
 			}
+			if wait > maxRetryAfterWait {
+				wait = maxRetryAfterWait
+			}
 			if wait > 0 {
-				select {
-				case <-ctx.Done():
-					return nil, ctx.Err()
-				case <-time.After(wait):
+				c.setPause(wait)
+				if err := c.waitForPause(ctx); err != nil {
+					return nil, err
 				}
 			}
 			skipBackoff = true
@@ -201,7 +281,7 @@ func (c *Client) doRequest(ctx context.Context, method, path string, body []byte
 		}
 
 		if resp.StatusCode >= 500 {
-			resp.Body.Close()
+			drainAndClose(resp.Body)
 			lastErr = fmt.Errorf("server error: %d", resp.StatusCode)
 			continue
 		}
@@ -233,7 +313,7 @@ func (c *Client) get(ctx context.Context, path string, out interface{}) error {
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer drainAndClose(resp.Body)
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		body, _ := io.ReadAll(resp.Body)
@@ -256,7 +336,7 @@ func (c *Client) postDecode(ctx context.Context, path string, in, out interface{
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer drainAndClose(resp.Body)
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		body, _ := io.ReadAll(resp.Body)
@@ -366,60 +446,83 @@ func (c *Client) BulkFetchChangelogs(ctx context.Context, keys []string) ([]Bulk
 // keys via POST /rest/api/3/changelog/bulkfetch, supporting optional fieldIds
 // filtering (<=10 fields), maxResults up to 10,000, and automatic chunking for
 // slices exceeding 1,000 issues.
-func (c *Client) BulkFetchChangelogsWithOptions(ctx context.Context, keys []string, opts BulkChangelogOptions) ([]BulkChangelogEntry, error) {
-	if len(keys) == 0 {
-		return nil, nil
-	}
-	if len(opts.FieldIDs) > BulkChangelogMaxFieldIDs {
-		return nil, fmt.Errorf("bulkfetch changelogs: at most %d fieldIds allowed, got %d", BulkChangelogMaxFieldIDs, len(opts.FieldIDs))
-	}
-
-	maxResults := opts.MaxResults
-	if maxResults <= 0 || maxResults > BulkChangelogMaxResults {
-		maxResults = BulkChangelogMaxResults
-	}
-
-	var all []BulkChangelogEntry
-	for i := 0; i < len(keys); i += BulkChangelogMaxIssues {
-		end := i + BulkChangelogMaxIssues
-		if end > len(keys) {
-			end = len(keys)
+// BulkFetchChangelogsIter streams pages of POST /rest/api/3/changelog/bulkfetch
+// so callers can persist each page immediately without buffering all batches in RAM.
+func (c *Client) BulkFetchChangelogsIter(ctx context.Context, keys []string, opts BulkChangelogOptions) iter.Seq2[[]BulkChangelogEntry, error] {
+	return func(yield func([]BulkChangelogEntry, error) bool) {
+		if len(keys) == 0 {
+			return
 		}
-		batch := keys[i:end]
-		nextPageToken := ""
+		if len(opts.FieldIDs) > BulkChangelogMaxFieldIDs {
+			yield(nil, fmt.Errorf("bulkfetch changelogs: at most %d fieldIds allowed, got %d", BulkChangelogMaxFieldIDs, len(opts.FieldIDs)))
+			return
+		}
 
-		for {
-			req := BulkChangelogRequest{
-				IssueIdsOrKeys: batch,
-				FieldIDs:       opts.FieldIDs,
-				MaxResults:     maxResults,
-				NextPageToken:  nextPageToken,
+		maxResults := opts.MaxResults
+		if maxResults <= 0 || maxResults > BulkChangelogMaxResults {
+			maxResults = BulkChangelogMaxResults
+		}
+
+		for i := 0; i < len(keys); i += BulkChangelogMaxIssues {
+			end := i + BulkChangelogMaxIssues
+			if end > len(keys) {
+				end = len(keys)
 			}
+			batch := keys[i:end]
+			nextPageToken := ""
 
-			var resp BulkChangelogResponse
-			if err := c.postDecode(ctx, "/rest/api/3/changelog/bulkfetch", req, &resp); err != nil {
-				return nil, err
-			}
-
-			for _, icl := range resp.IssueChangeLogs {
-				for _, h := range icl.ChangeHistories {
-					all = append(all, BulkChangelogEntry{
-						ID:      h.ID,
-						IssueID: icl.IssueID,
-						Author:  h.Author,
-						Created: epochMillisToRFC3339(h.Created),
-						Items:   h.Items,
-					})
+			for {
+				if err := ctx.Err(); err != nil {
+					yield(nil, err)
+					return
 				}
-			}
+				req := BulkChangelogRequest{
+					IssueIdsOrKeys: batch,
+					FieldIDs:       opts.FieldIDs,
+					MaxResults:     maxResults,
+					NextPageToken:  nextPageToken,
+				}
 
-			if resp.NextPageToken == "" {
-				break
+				var resp BulkChangelogResponse
+				if err := c.postDecode(ctx, "/rest/api/3/changelog/bulkfetch", req, &resp); err != nil {
+					yield(nil, err)
+					return
+				}
+
+				var page []BulkChangelogEntry
+				for _, icl := range resp.IssueChangeLogs {
+					for _, h := range icl.ChangeHistories {
+						page = append(page, BulkChangelogEntry{
+							ID:      h.ID,
+							IssueID: icl.IssueID,
+							Author:  h.Author,
+							Created: epochMillisToRFC3339(h.Created),
+							Items:   h.Items,
+						})
+					}
+				}
+				if len(page) > 0 {
+					if !yield(page, nil) {
+						return
+					}
+				}
+				if resp.NextPageToken == "" {
+					break
+				}
+				nextPageToken = resp.NextPageToken
 			}
-			nextPageToken = resp.NextPageToken
 		}
 	}
+}
 
+func (c *Client) BulkFetchChangelogsWithOptions(ctx context.Context, keys []string, opts BulkChangelogOptions) ([]BulkChangelogEntry, error) {
+	var all []BulkChangelogEntry
+	for page, err := range c.BulkFetchChangelogsIter(ctx, keys, opts) {
+		if err != nil {
+			return nil, err
+		}
+		all = append(all, page...)
+	}
 	return all, nil
 }
 
@@ -650,24 +753,40 @@ func (c *Client) GetBoardFilterJQL(ctx context.Context, boardID int) (string, er
 
 // GetSprints fetches all sprints for a board from the Agile API.
 func (c *Client) GetSprints(ctx context.Context, boardID int) ([]Sprint, error) {
-	path := fmt.Sprintf("/rest/agile/1.0/board/%d/sprint?state=active,closed,future", boardID)
-	var resp SprintResponse
-	if err := c.get(ctx, path, &resp); err != nil {
-		return nil, err
+	var all []Sprint
+	startAt := 0
+	for {
+		path := fmt.Sprintf("/rest/agile/1.0/board/%d/sprint?state=active,closed,future&startAt=%d&maxResults=50", boardID, startAt)
+		var resp SprintResponse
+		if err := c.get(ctx, path, &resp); err != nil {
+			return nil, err
+		}
+		all = append(all, resp.Values...)
+		if resp.IsLast || len(resp.Values) == 0 {
+			break
+		}
+		startAt += len(resp.Values)
 	}
-	return resp.Values, nil
+	return all, nil
 }
 
 // GetSprintIssues fetches all issue keys in a sprint from the Agile API.
 func (c *Client) GetSprintIssues(ctx context.Context, sprintID int) ([]string, error) {
-	path := fmt.Sprintf("/rest/agile/1.0/sprint/%d/issue?fields=key", sprintID)
-	var resp SprintIssuesResponse
-	if err := c.get(ctx, path, &resp); err != nil {
-		return nil, err
-	}
-	keys := make([]string, len(resp.Issues))
-	for i, issue := range resp.Issues {
-		keys[i] = issue.Key
+	var keys []string
+	startAt := 0
+	for {
+		path := fmt.Sprintf("/rest/agile/1.0/sprint/%d/issue?fields=key&startAt=%d&maxResults=100", sprintID, startAt)
+		var resp SprintIssuesResponse
+		if err := c.get(ctx, path, &resp); err != nil {
+			return nil, err
+		}
+		for _, issue := range resp.Issues {
+			keys = append(keys, issue.Key)
+		}
+		if len(resp.Issues) == 0 || (resp.Total > 0 && startAt+len(resp.Issues) >= resp.Total) || (resp.Total == 0 && len(resp.Issues) < 100) {
+			break
+		}
+		startAt += len(resp.Issues)
 	}
 	return keys, nil
 }
