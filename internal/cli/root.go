@@ -14,7 +14,6 @@ import (
 	"github.com/sthadka/jai/v7/pkg/core"
 	"github.com/sthadka/jai/v7/pkg/jira"
 	db "github.com/sthadka/jai/v7/pkg/store"
-	synce "github.com/sthadka/jai/v7/pkg/sync"
 )
 
 // CLI holds one invocation's flag values and the assembled engine. It replaces
@@ -32,7 +31,6 @@ type CLI struct {
 	format   string
 
 	engine   *core.Engine
-	bgWorker *synce.BackgroundWorker
 }
 
 // cliCtxKey is the context key under which the active *CLI is stored.
@@ -261,15 +259,6 @@ func (app *CLI) runSyncSynchronous(ctx context.Context) {
 // synced. First checks the background worker, then falls back to database sync
 // metadata.
 func (app *CLI) syncAge() int {
-	// Check background worker first
-	if app.bgWorker != nil {
-		age := app.bgWorker.SyncAge()
-		if age >= 0 {
-			return int(age.Seconds())
-		}
-	}
-
-	// Fall back to database sync metadata
 	if app.engine == nil || app.engine.Store == nil || app.engine.Config == nil {
 		return -1
 	}
@@ -341,9 +330,6 @@ func applyCommandGroups(root *cobra.Command) {
 func Execute() error {
 	app := &CLI{}
 	defer func() {
-		if app.bgWorker != nil {
-			app.bgWorker.Stop()
-		}
 		if app.engine != nil {
 			_ = app.engine.Close()
 		}
