@@ -87,15 +87,26 @@ type IntervalIndex struct {
 
 // NewIntervalIndex groups interval rows by issue key in seq order.
 func NewIntervalIndex(rows []IntervalRow) *IntervalIndex {
-	ix := &IntervalIndex{byKey: make(map[string][]IntervalRow)}
+	ix := &IntervalIndex{byKey: make(map[string][]IntervalRow, len(rows)/3+1)}
 	for _, r := range rows {
 		ix.byKey[r.IssueKey] = append(ix.byKey[r.IssueKey], r)
 	}
 	for k := range ix.byKey {
 		rs := ix.byKey[k]
-		sort.SliceStable(rs, func(i, j int) bool { return rs[i].Seq < rs[j].Seq })
+		if !isSortedBySeq(rs) {
+			sort.SliceStable(rs, func(i, j int) bool { return rs[i].Seq < rs[j].Seq })
+		}
 	}
 	return ix
+}
+
+func isSortedBySeq(rs []IntervalRow) bool {
+	for i := 1; i < len(rs); i++ {
+		if rs[i].Seq < rs[i-1].Seq {
+			return false
+		}
+	}
+	return true
 }
 
 // Keys returns the indexed issue keys, sorted for deterministic iteration.
@@ -116,13 +127,18 @@ func (ix *IntervalIndex) Intervals(key string) []IntervalRow { return ix.byKey[k
 // EnteredAt <= t < ExitedAt — so a transition instant belongs to exactly one interval and
 // is never double counted.
 func (ix *IntervalIndex) At(key string, t time.Time) (IntervalRow, bool) {
-	for _, r := range ix.byKey[key] {
-		if t.Before(r.EnteredAt) {
-			continue
-		}
-		if r.ExitedAt == nil || t.Before(*r.ExitedAt) {
-			return r, true
-		}
+	rs := ix.byKey[key]
+	if len(rs) == 0 {
+		return IntervalRow{}, false
+	}
+	// Binary search for the last interval with EnteredAt <= t.
+	idx := sort.Search(len(rs), func(i int) bool { return rs[i].EnteredAt.After(t) }) - 1
+	if idx < 0 {
+		return IntervalRow{}, false
+	}
+	r := rs[idx]
+	if r.ExitedAt == nil || t.Before(*r.ExitedAt) {
+		return r, true
 	}
 	return IntervalRow{}, false
 }

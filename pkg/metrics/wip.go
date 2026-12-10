@@ -1,7 +1,9 @@
 package metrics
 
 import (
+	"sort"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -66,28 +68,49 @@ func (wipProvider) Compute(s *Service, q Query) (*Result, error) {
 		return nil, err
 	}
 	asOf := s.asOf(q)
-	ix := NewIntervalIndex(intervals)
 	r.Cohort = "daily work-in-progress (issues in a wip_stage; UTC-midnight sampling)"
 
 	from, to := seriesRange(q, asOf, intervals)
-	for _, day := range DailySamples(from, to) {
-		count := 0
-		for _, key := range ix.Keys() {
-			stage, covered := ix.StageAt(key, day)
-			if covered && s.pol.IsWIPStage(stage) {
-				count++
-			}
+	days := DailySamples(from, to)
+	diff := make([]int, len(days)+1)
+	reconstructed := 0
+	for _, iv := range intervals {
+		stage := strings.TrimSpace(iv.Stage)
+		if stage == "" {
+			stage = StageUnknown
 		}
-		r.Series = append(r.Series, PeriodPoint{Period: DayKey(day), Count: count})
+		if !s.pol.IsWIPStage(stage) {
+			continue
+		}
+		if !asOf.Before(iv.EnteredAt) && (iv.ExitedAt == nil || asOf.Before(*iv.ExitedAt)) {
+			reconstructed++
+		}
+		if len(days) == 0 {
+			continue
+		}
+		lo := sort.Search(len(days), func(i int) bool { return !days[i].Before(iv.EnteredAt) })
+		if lo >= len(days) {
+			continue
+		}
+		hi := len(days)
+		if iv.ExitedAt != nil {
+			hi = sort.Search(len(days), func(i int) bool { return !days[i].Before(*iv.ExitedAt) })
+		}
+		if lo < hi {
+			diff[lo]++
+			diff[hi]--
+		}
+	}
+	if len(days) > 0 {
+		r.Series = make([]PeriodPoint, len(days))
+		acc := 0
+		for i, day := range days {
+			acc += diff[i]
+			r.Series[i] = PeriodPoint{Period: DayKey(day), Count: acc}
+		}
 	}
 
 	// Reconcile reconstructed current WIP (at as_of) against the issues snapshot.
-	reconstructed := 0
-	for _, key := range ix.Keys() {
-		if stage, covered := ix.StageAt(key, asOf); covered && s.pol.IsWIPStage(stage) {
-			reconstructed++
-		}
-	}
 	r.Eligible = reconstructed
 	if snap, err := s.snapshotWIP(q.Projects); err == nil && snap != reconstructed {
 		r.warn("reconstructed current WIP (" + strconv.Itoa(reconstructed) + ") differs from issues snapshot (" + strconv.Itoa(snap) + "); verify stage mapping/history completeness before trusting the series")
