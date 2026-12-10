@@ -130,3 +130,35 @@ func TestUsersUpsertBatchAndLookup(t *testing.T) {
 		t.Fatalf("GetUserDisplayName(missing) = (_, %v, %v), want (_, false, nil)", ok, err)
 	}
 }
+
+func TestMigration28IndexesAndUsers(t *testing.T) {
+	db := openTestDB(t)
+	// Re-running Migrate must be idempotent.
+	if err := db.Migrate(); err != nil {
+		t.Fatalf("second Migrate: %v", err)
+	}
+
+	hasIndex := func(name string) bool {
+		var cnt int
+		if err := db.ReadDB().QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name=?`, name).Scan(&cnt); err != nil {
+			t.Fatalf("query index %s: %v", name, err)
+		}
+		return cnt > 0
+	}
+	for _, dropped := range []string{
+		"idx_issues_project", "idx_comments_issue", "idx_changelog_issue",
+		"idx_ffi_gen_issue", "idx_fim_gen_issue",
+	} {
+		if hasIndex(dropped) {
+			t.Errorf("redundant index %s should have been dropped by migration v28", dropped)
+		}
+	}
+	for _, created := range []string{
+		"idx_issues_priority_lower", "idx_issues_resolved", "idx_priorities_name",
+		"idx_changelog_field_to_value", "idx_users_display_name",
+	} {
+		if !hasIndex(created) {
+			t.Errorf("expected index %s from migration v28", created)
+		}
+	}
+}

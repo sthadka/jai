@@ -8,6 +8,7 @@ import (
 
 	"github.com/sthadka/jai/v7/pkg/config"
 	"github.com/sthadka/jai/v7/pkg/jira"
+	"github.com/sthadka/jai/v7/pkg/jql"
 	"github.com/sthadka/jai/v7/pkg/query"
 	db "github.com/sthadka/jai/v7/pkg/store"
 )
@@ -290,5 +291,66 @@ func TestRunLocalJQLQuery_CustomJSONField(t *testing.T) {
 	}
 	if len(keys) != 1 || keys[0] != "ROX-9" {
 		t.Errorf("keys = %v, want [ROX-9] (filtered on JSON custom field)", keys)
+	}
+}
+
+func TestRunLocalJQLQuery_NeqExcludesNullAndEmptyStatus(t *testing.T) {
+	database := setupLocalJQL(t)
+	g.jsonOut = true
+
+	for _, stmt := range []string{
+		`INSERT INTO issues (key, project, summary, status) VALUES ('NEQ-OPEN', 'NEQ', 'Open issue', 'Open')`,
+		`INSERT INTO issues (key, project, summary, status) VALUES ('NEQ-DONE', 'NEQ', 'Done issue', 'Done')`,
+		`INSERT INTO issues (key, project, summary, status) VALUES ('NEQ-EMPTY', 'NEQ', 'Empty status', '')`,
+		`INSERT INTO issues (key, project, summary, status) VALUES ('NEQ-NULL', 'NEQ', 'Null status', NULL)`,
+	} {
+		if _, err := database.Exec(stmt); err != nil {
+			t.Fatalf("seed %q: %v", stmt, err)
+		}
+	}
+
+	out := captureStdout(t, func() {
+		if err := g.runLocalJQLQuery(`project = NEQ AND status != Done`); err != nil {
+			t.Fatalf("runLocalJQLQuery: %v", err)
+		}
+	})
+	var env struct {
+		OK      bool     `json:"ok"`
+		Columns []string `json:"columns"`
+		Rows    [][]any  `json:"rows"`
+	}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &env); err != nil {
+		t.Fatalf("unmarshal %q: %v", out, err)
+	}
+	if len(env.Rows) != 1 || env.Rows[0][0] != "NEQ-OPEN" {
+		t.Fatalf("status != Done rows = %v, want only [NEQ-OPEN] (must exclude Done, '', and NULL)", env.Rows)
+	}
+}
+
+func TestJQLIDResolverUsersAndChangelogPrecedence(t *testing.T) {
+	database := setupLocalJQL(t)
+	fm := jql.FieldMap{"assignee": {Column: "assignee", Kind: jql.KindString, Entity: true}}
+	resolve := g.jqlIDResolver(fm)
+
+	// 1. users table takes precedence (O(1) PK lookup, no issue_blobs needed).
+	if err := database.UpsertUsersBatch(t.Context(), []db.User{{AccountID: "5f8a00010002000300040005", DisplayName: "Alice FromUsers"}}); err != nil {
+		t.Fatalf("UpsertUsersBatch: %v", err)
+	}
+	name, ok, err := resolve("assignee", "5f8a00010002000300040005")
+	if err != nil || !ok || name != "Alice FromUsers" {
+		t.Fatalf("users lookup = (%q, %v, %v), want (Alice FromUsers, true, nil)", name, ok, err)
+	}
+
+	// 2. changelog fallback when absent from users table.
+	if err := database.InsertChangelog(&db.ChangelogEntry{
+		ID: "cl-u1", IssueKey: "ROX-1", Field: "assignee",
+		ToValue: "5f8a00010002000300040006", ToString: "Bob FromChangelog",
+		ChangedAt: "2025-01-01T00:00:00Z",
+	}); err != nil {
+		t.Fatalf("InsertChangelog: %v", err)
+	}
+	name, ok, err = resolve("assignee", "5f8a00010002000300040006")
+	if err != nil || !ok || name != "Bob FromChangelog" {
+		t.Fatalf("changelog lookup = (%q, %v, %v), want (Bob FromChangelog, true, nil)", name, ok, err)
 	}
 }

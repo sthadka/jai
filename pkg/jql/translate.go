@@ -404,8 +404,7 @@ func (cp *compiler) compare(c *ResolvedClause) (string, error) {
 	return cp.e.numericCompare(col, op, formatNum(v.Num)), nil
 }
 
-// arrayIn compiles IN / NOT IN over a JSON-array column as an OR of containment
-// tests.
+// arrayIn compiles IN / NOT IN over a JSON-array column via arrayContainsAny.
 func (cp *compiler) arrayIn(col string, values []ResolvedValue, negate bool) string {
 	vals := make([]string, len(values))
 	for i, v := range values {
@@ -463,7 +462,7 @@ func ciEq(col string, v ResolvedValue) string {
 }
 
 // ciNeq renders a case-insensitive `!=` test for a textual column that still
-// excludes EMPTY: lower(COALESCE(col,”)) NOT IN (”, lower(literal)).
+// excludes NULL and empty values without wrapping col in COALESCE.
 func ciNeq(col string, v ResolvedValue) string {
 	return "(" + col + " IS NOT NULL AND " + col + " != '' AND lower(" + col + ") != lower(" + scalarLiteral(v) + "))"
 }
@@ -475,7 +474,7 @@ func ciIn(col string, values []ResolvedValue) string {
 }
 
 // ciNotIn renders a case-insensitive NOT IN test for a textual column that still
-// excludes EMPTY: lower(COALESCE(col,”)) NOT IN (”, lower(l1), ...).
+// excludes NULL and empty values without wrapping col in COALESCE.
 func ciNotIn(col string, values []ResolvedValue) string {
 	return "(" + col + " IS NOT NULL AND " + col + " != '' AND lower(" + col + ") NOT IN (" + loweredLiteralList(values) + "))"
 }
