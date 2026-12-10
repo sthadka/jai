@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
+	"sync"
 	"strings"
 	"testing"
 )
@@ -122,6 +124,7 @@ func TestBulkFetchBatchLimit(t *testing.T) {
 }
 
 func TestBulkFetchIssues_Chunking(t *testing.T) {
+	var batchMu sync.Mutex
 	var batchSizes []int
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/rest/api/3/issue/bulkfetch" {
@@ -132,7 +135,9 @@ func TestBulkFetchIssues_Chunking(t *testing.T) {
 			IDs []string `json:"issueIdsOrKeys"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
+		batchMu.Lock()
 		batchSizes = append(batchSizes, len(req.IDs))
+		batchMu.Unlock()
 		issues := make([]*Issue, len(req.IDs))
 		for i, id := range req.IDs {
 			issues[i] = &Issue{ID: FlexID(id), Key: "ENG-" + id, Fields: json.RawMessage(`{"summary":"ok"}`)}
@@ -157,8 +162,9 @@ func TestBulkFetchIssues_Chunking(t *testing.T) {
 	if len(res.Issues) != 150 {
 		t.Fatalf("got %d issues, want 150", len(res.Issues))
 	}
-	if len(batchSizes) != 2 || batchSizes[0] != 100 || batchSizes[1] != 50 {
-		t.Errorf("comment batch sizes = %v, want [100 50]", batchSizes)
+	slices.Sort(batchSizes)
+	if len(batchSizes) != 2 || batchSizes[0] != 50 || batchSizes[1] != 100 {
+		t.Errorf("comment batch sizes = %v, want [50 100]", batchSizes)
 	}
 
 	// Scalar-only: all 150 fit in 1 call (up to 1000).
@@ -178,11 +184,14 @@ func TestBulkFetchIssues_Chunking(t *testing.T) {
 }
 
 func TestBulkFetchChangelogsWithOptions(t *testing.T) {
+	var reqMu sync.Mutex
 	var gotReqs []BulkChangelogRequest
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req BulkChangelogRequest
 		_ = json.NewDecoder(r.Body).Decode(&req)
+		reqMu.Lock()
 		gotReqs = append(gotReqs, req)
+		reqMu.Unlock()
 		json.NewEncoder(w).Encode(BulkChangelogResponse{})
 	}))
 	defer srv.Close()
@@ -210,8 +219,10 @@ func TestBulkFetchChangelogsWithOptions(t *testing.T) {
 	if len(gotReqs) != 2 {
 		t.Fatalf("expected 2 chunked calls, got %d", len(gotReqs))
 	}
-	if len(gotReqs[0].IssueIdsOrKeys) != 1000 || len(gotReqs[1].IssueIdsOrKeys) != 50 {
-		t.Errorf("chunk sizes = [%d, %d], want [1000, 50]", len(gotReqs[0].IssueIdsOrKeys), len(gotReqs[1].IssueIdsOrKeys))
+	sizes := []int{len(gotReqs[0].IssueIdsOrKeys), len(gotReqs[1].IssueIdsOrKeys)}
+	slices.Sort(sizes)
+	if sizes[0] != 50 || sizes[1] != 1000 {
+		t.Errorf("chunk sizes = %v, want [50 1000]", sizes)
 	}
 	if gotReqs[0].MaxResults != BulkChangelogMaxResults {
 		t.Errorf("MaxResults = %d, want %d", gotReqs[0].MaxResults, BulkChangelogMaxResults)

@@ -2,8 +2,8 @@ package sync
 
 import (
 	"context"
-	"iter"
 	"fmt"
+	"iter"
 	"regexp"
 	"strings"
 	"sync"
@@ -621,14 +621,18 @@ func (e *Engine) syncSource(ctx context.Context, src config.SyncSource, full, re
 		err    error
 	}
 	fetchCtx, cancelFetch := context.WithCancel(ctx)
-	defer cancelFetch()
+	stopCh := make(chan struct{})
+	defer func() {
+		close(stopCh)
+		cancelFetch()
+	}()
 	pageCh := make(chan searchPage, 1)
 	go func() {
 		defer close(pageCh)
 		for page, err := range e.client.SearchAll(fetchCtx, jql, fields) {
 			select {
 			case pageCh <- searchPage{issues: page, err: err}:
-			case <-fetchCtx.Done():
+			case <-stopCh:
 				return
 			}
 			if err != nil {
@@ -729,6 +733,15 @@ func (e *Engine) syncSource(ctx context.Context, src config.SyncSource, full, re
 
 		// Emit an intermediate update after each page.
 		ch <- Progress{Project: src.Name, New: newCount, Updated: updatedCount, Total: total}
+	}
+	if err := ctx.Err(); err != nil {
+		if full && lastUpdated != "" {
+			_ = e.db.SetResumeCursor(src.Name, lastUpdated)
+		}
+		elapsed := time.Since(start).Seconds()
+		_ = e.db.UpdateSyncMeta(src.Name, elapsed, total, newCount+updatedCount, err.Error(), lastUpdated)
+		ch <- Progress{Project: src.Name, New: newCount, Updated: updatedCount, Total: total, Error: err, Done: true}
+		return
 	}
 
 	// Sync completed successfully — clear the resume cursor.
@@ -914,25 +927,25 @@ func (e *Engine) SyncChangelogsWithOptions(ctx context.Context, sourceFilter str
 				BulkFetchChangelogsIter(ctx context.Context, keys []string, opts jira.BulkChangelogOptions) iter.Seq2[[]jira.BulkChangelogEntry, error]
 			}
 			streamClient, hasStream := e.client.(streamingBulkChangelogClient)
-			fetchAndStore := func(batch []string) error {
+			fetchAndStore := func(batch []string) (fetchErr error, storeErr error) {
 				if hasStream {
 					for page, err := range streamClient.BulkFetchChangelogsIter(ctx, batch, bulkOpts) {
 						if err != nil {
-							return err
+							return err, nil
 						}
 						dbEntries := ExtractBulkChangelog(page, idToKey)
 						if err := e.db.InsertChangelogBatch(dbEntries); err != nil {
-							return err
+							return nil, err
 						}
 					}
 				} else {
 					entries, err := e.client.BulkFetchChangelogsWithOptions(ctx, batch, bulkOpts)
 					if err != nil {
-						return err
+						return err, nil
 					}
 					dbEntries := ExtractBulkChangelog(entries, idToKey)
 					if err := e.db.InsertChangelogBatch(dbEntries); err != nil {
-						return err
+						return nil, err
 					}
 				}
 				if isFullHistory {
@@ -944,10 +957,10 @@ func (e *Engine) SyncChangelogsWithOptions(ctx context.Context, sourceFilter str
 				synced += len(batch)
 				emit()
 				mu.Unlock()
-				return nil
+				return nil, nil
 			}
 			process := func(batch []string) {
-				if err := fetchAndStore(batch); err != nil {
+				if ferr, serr := fetchAndStore(batch); ferr != nil || serr != nil {
 					mu.Lock()
 					skipped += len(batch)
 					emit()
@@ -955,13 +968,20 @@ func (e *Engine) SyncChangelogsWithOptions(ctx context.Context, sourceFilter str
 				}
 			}
 
-			// Fetch the first batch synchronously: a failure here means the bulk
-			// endpoint is unavailable, so fall back to per-issue for everything
-			// rather than firing every batch at a doomed call.
-			if err := fetchAndStore(batches[0]); err != nil {
+			// Fetch the first batch synchronously: a fetch failure here means the
+			// bulk endpoint is unavailable, so fall back to per-issue; a local DB
+			// store error skips only the first batch.
+			ferr, serr := fetchAndStore(batches[0])
+			if ferr != nil {
 				bulkFailed = true
 				fallbackKeys = append(fallbackKeys, bulkKeys...)
 			} else {
+				if serr != nil {
+					mu.Lock()
+					skipped += len(batches[0])
+					emit()
+					mu.Unlock()
+				}
 				// Fan the remaining batches across a bounded worker pool.
 				jobs := make(chan []string)
 				var wg sync.WaitGroup

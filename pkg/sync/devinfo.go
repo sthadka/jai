@@ -2,9 +2,9 @@ package sync
 
 import (
 	"context"
+	"sync"
 
 	"github.com/sthadka/jai/v7/pkg/config"
-	"sync"
 	"github.com/sthadka/jai/v7/pkg/jira"
 	db "github.com/sthadka/jai/v7/pkg/store"
 )

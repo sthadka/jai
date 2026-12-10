@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -160,7 +161,7 @@ func (c *Client) setPause(wait time.Duration) {
 // OAuth 2.0), use NewWithClient with a custom *http.Client.
 func New(baseURL, email, token string, ratePerSec float64, opts ...ClientOption) *Client {
 	httpClient := &http.Client{
-		Timeout: 30 * time.Second,
+		Timeout: 120 * time.Second,
 		Transport: &BasicAuthTransport{
 			Email:    email,
 			APIToken: token,
@@ -187,7 +188,10 @@ func NewWithClient(baseURL string, httpClient *http.Client, ratePerSec float64, 
 		burst = 1
 	}
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 30 * time.Second}
+		httpClient = &http.Client{
+			Timeout:   120 * time.Second,
+			Transport: defaultTransport(),
+		}
 	}
 	c := &Client{
 		baseURL:    strings.TrimRight(baseURL, "/"),
@@ -443,10 +447,8 @@ func (c *Client) BulkFetchChangelogs(ctx context.Context, keys []string) ([]Bulk
 }
 
 // BulkFetchChangelogsWithOptions fetches changelogs for the given issue IDs or
-// keys via POST /rest/api/3/changelog/bulkfetch, supporting optional fieldIds
-// filtering (<=10 fields), maxResults up to 10,000, and automatic chunking for
-// slices exceeding 1,000 issues.
 // BulkFetchChangelogsIter streams pages of POST /rest/api/3/changelog/bulkfetch
+// using a bounded parallel worker pool across independent 1,000-issue batches
 // so callers can persist each page immediately without buffering all batches in RAM.
 func (c *Client) BulkFetchChangelogsIter(ctx context.Context, keys []string, opts BulkChangelogOptions) iter.Seq2[[]BulkChangelogEntry, error] {
 	return func(yield func([]BulkChangelogEntry, error) bool) {
@@ -463,53 +465,95 @@ func (c *Client) BulkFetchChangelogsIter(ctx context.Context, keys []string, opt
 			maxResults = BulkChangelogMaxResults
 		}
 
+		var batches [][]string
 		for i := 0; i < len(keys); i += BulkChangelogMaxIssues {
 			end := i + BulkChangelogMaxIssues
 			if end > len(keys) {
 				end = len(keys)
 			}
-			batch := keys[i:end]
-			nextPageToken := ""
+			batches = append(batches, keys[i:end])
+		}
 
-			for {
-				if err := ctx.Err(); err != nil {
-					yield(nil, err)
-					return
-				}
-				req := BulkChangelogRequest{
-					IssueIdsOrKeys: batch,
-					FieldIDs:       opts.FieldIDs,
-					MaxResults:     maxResults,
-					NextPageToken:  nextPageToken,
-				}
+		iterCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		type pageRes struct {
+			entries []BulkChangelogEntry
+			err     error
+		}
+		workers := min(4, len(batches))
+		jobs := make(chan []string, len(batches))
+		for _, b := range batches {
+			jobs <- b
+		}
+		close(jobs)
+		results := make(chan pageRes, workers)
 
-				var resp BulkChangelogResponse
-				if err := c.postDecode(ctx, "/rest/api/3/changelog/bulkfetch", req, &resp); err != nil {
-					yield(nil, err)
-					return
-				}
-
-				var page []BulkChangelogEntry
-				for _, icl := range resp.IssueChangeLogs {
-					for _, h := range icl.ChangeHistories {
-						page = append(page, BulkChangelogEntry{
-							ID:      h.ID,
-							IssueID: icl.IssueID,
-							Author:  h.Author,
-							Created: epochMillisToRFC3339(h.Created),
-							Items:   h.Items,
-						})
+		var wg sync.WaitGroup
+		for range workers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for batch := range jobs {
+					nextPageToken := ""
+					for {
+						if iterCtx.Err() != nil {
+							return
+						}
+						req := BulkChangelogRequest{
+							IssueIdsOrKeys: batch,
+							FieldIDs:       opts.FieldIDs,
+							MaxResults:     maxResults,
+							NextPageToken:  nextPageToken,
+						}
+						var resp BulkChangelogResponse
+						if err := c.postDecode(iterCtx, "/rest/api/3/changelog/bulkfetch", req, &resp); err != nil {
+							select {
+							case results <- pageRes{err: err}:
+							case <-iterCtx.Done():
+							}
+							cancel()
+							return
+						}
+						var page []BulkChangelogEntry
+						for _, icl := range resp.IssueChangeLogs {
+							for _, h := range icl.ChangeHistories {
+								page = append(page, BulkChangelogEntry{
+									ID:      h.ID,
+									IssueID: icl.IssueID,
+									Author:  h.Author,
+									Created: epochMillisToRFC3339(h.Created),
+									Items:   h.Items,
+								})
+							}
+						}
+						if len(page) > 0 {
+							select {
+							case results <- pageRes{entries: page}:
+							case <-iterCtx.Done():
+								return
+							}
+						}
+						if resp.NextPageToken == "" {
+							break
+						}
+						nextPageToken = resp.NextPageToken
 					}
 				}
-				if len(page) > 0 {
-					if !yield(page, nil) {
-						return
-					}
-				}
-				if resp.NextPageToken == "" {
-					break
-				}
-				nextPageToken = resp.NextPageToken
+			}()
+		}
+		go func() {
+			wg.Wait()
+			close(results)
+		}()
+
+		for res := range results {
+			if res.err != nil {
+				yield(nil, res.err)
+				return
+			}
+			if !yield(res.entries, nil) {
+				cancel()
+				return
 			}
 		}
 	}
