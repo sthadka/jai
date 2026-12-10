@@ -94,3 +94,43 @@ func TestCommandGroupsCoverEveryCommand(t *testing.T) {
 		}
 	}
 }
+
+func TestRunAutoSyncNonBlockingSkipsNetwork(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	// Point Jira at an unreachable localhost port; non-blocking CLI reads must
+	// never block on VerifyAuth even when sync_metadata is empty (stale).
+	cfg := "" +
+		"jira:\n" +
+		"  url: http://127.0.0.1:1\n" +
+		"  email: me@example.com\n" +
+		"  token: dummy\n" +
+		"db:\n" +
+		"  path: " + filepath.Join(dir, "jai.db") + "\n" +
+		"sync_sources:\n" +
+		"  - name: proj\n" +
+		"    jql: project = PROJ\n"
+	if err := os.WriteFile(cfgPath, []byte(cfg), 0600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	app := &CLI{}
+	defer func() {
+		if app.engine != nil {
+			_ = app.engine.Close()
+		}
+	}()
+	root := &cobra.Command{Use: "jai"}
+	bindRoot(root, app)
+	root.AddCommand(queryCmd)
+	root.SetArgs([]string{"--config", cfgPath, "query", "SELECT 1 AS n"})
+
+	var runErr error
+	out := captureStdout(t, func() { runErr = root.Execute() })
+	if runErr != nil {
+		t.Fatalf("non-blocking stale query failed: %v", runErr)
+	}
+	if !strings.Contains(out, "1") {
+		t.Errorf("expected query result in output, got: %q", out)
+	}
+}

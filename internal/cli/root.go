@@ -154,9 +154,18 @@ func shouldAutoSync(database db.Store, cfg *config.Config) bool {
 		interval = 15 * time.Minute
 	}
 
+	metas, err := database.AllSyncMeta()
+	if err != nil {
+		return true
+	}
+	byName := make(map[string]*db.SyncMeta, len(metas))
+	for _, m := range metas {
+		byName[m.Project] = m
+	}
+
 	for _, src := range cfg.SyncSources {
-		meta, err := database.GetSyncMeta(src.Name)
-		if err != nil || !meta.LastSyncTime.Valid || meta.LastSyncTime.String == "" {
+		meta := byName[src.Name]
+		if meta == nil || !meta.LastSyncTime.Valid || meta.LastSyncTime.String == "" {
 			return true
 		}
 		t, err := time.Parse(time.RFC3339, meta.LastSyncTime.String)
@@ -172,11 +181,16 @@ func (app *CLI) runAutoSync(ctx context.Context) {
 		ctx = context.Background()
 	}
 
-	// Verify authentication before auto-syncing. If credentials are invalid,
-	// exit rather than silently serving stale local data or letting an
-	// anonymous sync pull the wrong results — Jira returns very different data
-	// depending on auth. Transient (non-auth) failures fall through so cached
-	// reads still work offline; run with --no-sync to skip this entirely.
+	// Non-blocking CLI reads must never stall on live Jira HTTP calls (including
+	// VerifyAuth) or spawn an in-process worker that dies when main() exits.
+	if !app.waitSync {
+		fmt.Fprintln(os.Stderr, "(cache stale; run 'jai sync' or pass --wait-sync)")
+		return
+	}
+
+	// Verify authentication before synchronous auto-syncing. If credentials are
+	// invalid, exit rather than silently serving stale local data or letting an
+	// anonymous sync pull the wrong results.
 	if err := app.engine.Sync.VerifyAuth(ctx); err != nil {
 		var authErr *jira.AuthError
 		if errors.As(err, &authErr) {
@@ -188,23 +202,7 @@ func (app *CLI) runAutoSync(ctx context.Context) {
 		return
 	}
 
-	// If --wait-sync is set, use synchronous behavior
-	if app.waitSync {
-		app.runSyncSynchronous(ctx)
-		return
-	}
-
-	// Non-blocking: start background worker and return immediately
-	if app.bgWorker == nil {
-		interval, err := time.ParseDuration(app.engine.Config.Sync.Interval)
-		if err != nil {
-			interval = 15 * time.Minute
-		}
-		app.bgWorker = synce.NewBackgroundWorker(app.engine.Sync, interval)
-		app.bgWorker.Start(ctx)
-	}
-
-	fmt.Fprintln(os.Stderr, "(syncing...)")
+	app.runSyncSynchronous(ctx)
 }
 
 func (app *CLI) runSyncSynchronous(ctx context.Context) {
@@ -276,10 +274,18 @@ func (app *CLI) syncAge() int {
 		return -1
 	}
 
+	metas, err := app.engine.Store.AllSyncMeta()
+	if err != nil {
+		return -1
+	}
+	byName := make(map[string]*db.SyncMeta, len(metas))
+	for _, m := range metas {
+		byName[m.Project] = m
+	}
 	var oldestSync time.Time
 	for _, src := range app.engine.Config.SyncSources {
-		meta, err := app.engine.Store.GetSyncMeta(src.Name)
-		if err != nil || !meta.LastSyncTime.Valid || meta.LastSyncTime.String == "" {
+		meta := byName[src.Name]
+		if meta == nil || !meta.LastSyncTime.Valid || meta.LastSyncTime.String == "" {
 			continue
 		}
 		t, err := time.Parse(time.RFC3339, meta.LastSyncTime.String)
@@ -290,7 +296,6 @@ func (app *CLI) syncAge() int {
 			oldestSync = t
 		}
 	}
-
 	if oldestSync.IsZero() {
 		return -1
 	}
@@ -335,6 +340,14 @@ func applyCommandGroups(root *cobra.Command) {
 // Execute assembles the CLI and runs the root command.
 func Execute() error {
 	app := &CLI{}
+	defer func() {
+		if app.bgWorker != nil {
+			app.bgWorker.Stop()
+		}
+		if app.engine != nil {
+			_ = app.engine.Close()
+		}
+	}()
 	bindRoot(rootCmd, app)
 	applyCommandGroups(rootCmd)
 	rootCmd.SetHelpFunc(colorizedHelpFunc)

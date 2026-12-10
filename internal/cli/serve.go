@@ -2,7 +2,6 @@ package cli
 
 import (
 	"fmt"
-	"os"
 	"strings"
 	"time"
 
@@ -42,19 +41,9 @@ Examples:
 			app.engine.Config.MCP.Toolsets = strings.Split(toolsets, ",")
 		}
 
-		// Discover fields first (non-fatal for serve - will retry in background sync)
-		var overrides map[string]string
-		if app.engine.Config.Fields.Overrides != nil {
-			overrides = app.engine.Config.Fields.Overrides
-		}
-		if err := app.engine.Sync.DiscoverFields(cmd.Context(), overrides); err != nil {
-			fmt.Fprintf(os.Stderr, "warning: field discovery failed (will retry in background): %v\n", err)
-		}
-		if err := app.engine.Sync.SyncPriorities(cmd.Context()); err != nil {
-			fmt.Fprintf(os.Stderr, "warning: priority sync failed (will retry in background): %v\n", err)
-		}
-
-		// Start background sync worker
+		// Start background sync worker (runs VerifyAuth, DiscoverFields,
+		// SyncPriorities, and Sync asynchronously so the MCP transport binds
+		// immediately even when Jira is slow or unreachable).
 		interval, err := time.ParseDuration(app.engine.Config.Sync.Interval)
 		if err != nil {
 			interval = 15 * time.Minute
