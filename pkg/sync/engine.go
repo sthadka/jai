@@ -739,7 +739,11 @@ func (e *Engine) syncSource(ctx context.Context, src config.SyncSource, full, re
 			_ = e.db.SetResumeCursor(src.Name, lastUpdated)
 		}
 		elapsed := time.Since(start).Seconds()
-		_ = e.db.UpdateSyncMeta(src.Name, elapsed, total, newCount+updatedCount, err.Error(), lastUpdated)
+		hwm := ""
+		if full {
+			hwm = lastUpdated
+		}
+		_ = e.db.UpdateSyncMeta(src.Name, elapsed, total, newCount+updatedCount, err.Error(), hwm)
 		ch <- Progress{Project: src.Name, New: newCount, Updated: updatedCount, Total: total, Error: err, Done: true}
 		return
 	}
