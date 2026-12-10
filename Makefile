@@ -1,5 +1,5 @@
 # ==============================================================================
-#  jai — Sync Jira Cloud to local SQLite and query it with SQL, CLI, and TUI
+#  jai — Sync Jira Cloud to local SQLite and query it with SQL and CLI
 # ==============================================================================
 
 MODULE      := github.com/sthadka/jai

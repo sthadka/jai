@@ -300,7 +300,6 @@ func (app *CLI) runInit(cmd *cobra.Command, args []string) error {
 	type ref struct{ cmd, desc string }
 	refs := []ref{
 		{"jai query \"SELECT key, summary, status FROM issues LIMIT 10\"", "Run a SQL query"},
-		{"jai tui", "Open the full-screen TUI"},
 		{"jai get ROX-123", "Fetch a single issue"},
 		{"jai sync", "Incremental sync (new/updated issues)"},
 		{"jai sync --full", "Full resync of all issues"},

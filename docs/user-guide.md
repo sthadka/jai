@@ -632,12 +632,6 @@ accepts `metric`, `project`, `as_of`, `from`, `to`, `period`, `cohort`,
 `basis`, `genuine` and `timeout_seconds` (default 25s, capped at 30s). Enable
 it with `jai serve --toolsets metrics` (or include it in `JAI_MCP_TOOLSETS`).
 
-### TUI metrics pane
-
-In `jai tui`, press `m` to open the read-only metrics pane. It renders the same
-computed metrics through the shared service; scroll with the usual vim-style
-keys. It never writes the fact store.
-
 ### Dashboard
 
 ```sh
