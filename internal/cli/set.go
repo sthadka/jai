@@ -8,9 +8,9 @@ import (
 	"strings"
 
 	"github.com/spf13/cobra"
-	"github.com/sthadka/jai/v7/pkg/fieldwrap"
-	"github.com/sthadka/jai/v7/pkg/jira"
-	"github.com/sthadka/jai/v7/pkg/output"
+	"github.com/sthadka/jai/v8/pkg/fieldwrap"
+	"github.com/sthadka/jai/v8/pkg/jira"
+	"github.com/sthadka/jai/v8/pkg/output"
 )
 
 var (

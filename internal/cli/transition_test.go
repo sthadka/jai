@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/sthadka/jai/v7/pkg/jira"
+	"github.com/sthadka/jai/v8/pkg/jira"
 )
 
 func TestResolveTransition(t *testing.T) {

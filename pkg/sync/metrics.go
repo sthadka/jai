@@ -3,10 +3,10 @@ package sync
 import (
 	"errors"
 
-	"github.com/sthadka/jai/v7/pkg/clock"
-	"github.com/sthadka/jai/v7/pkg/config"
-	"github.com/sthadka/jai/v7/pkg/metrics"
-	db "github.com/sthadka/jai/v7/pkg/store"
+	"github.com/sthadka/jai/v8/pkg/clock"
+	"github.com/sthadka/jai/v8/pkg/config"
+	"github.com/sthadka/jai/v8/pkg/metrics"
+	db "github.com/sthadka/jai/v8/pkg/store"
 )
 
 // metricWriter drives the flow-metric fact store (internal/metrics) from sync

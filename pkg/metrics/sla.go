@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/sthadka/jai/v7/pkg/config"
+	"github.com/sthadka/jai/v8/pkg/config"
 )
 
 // MetricSecuritySLA is the security remediation-timing / SLA metric. It is deliberately

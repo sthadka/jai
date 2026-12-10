@@ -6,7 +6,7 @@ import (
 	"strings"
 	"time"
 
-	db "github.com/sthadka/jai/v7/pkg/store"
+	db "github.com/sthadka/jai/v8/pkg/store"
 )
 
 // activeGenSub is the scalar subquery selecting the active generation id. Every reader

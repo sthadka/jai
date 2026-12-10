@@ -5,8 +5,8 @@ import (
 	"strings"
 
 	"github.com/spf13/cobra"
-	"github.com/sthadka/jai/v7/pkg/output"
-	db "github.com/sthadka/jai/v7/pkg/store"
+	"github.com/sthadka/jai/v8/pkg/output"
+	db "github.com/sthadka/jai/v8/pkg/store"
 )
 
 var (

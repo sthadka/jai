@@ -8,8 +8,8 @@ import (
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
-	"github.com/sthadka/jai/v7/pkg/output"
-	synce "github.com/sthadka/jai/v7/pkg/sync"
+	"github.com/sthadka/jai/v8/pkg/output"
+	synce "github.com/sthadka/jai/v8/pkg/sync"
 )
 
 // registerSyncTools registers all sync-related tools.

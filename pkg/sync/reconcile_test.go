@@ -10,9 +10,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/sthadka/jai/v7/pkg/config"
-	"github.com/sthadka/jai/v7/pkg/jira"
-	db "github.com/sthadka/jai/v7/pkg/store"
+	"github.com/sthadka/jai/v8/pkg/config"
+	"github.com/sthadka/jai/v8/pkg/jira"
+	db "github.com/sthadka/jai/v8/pkg/store"
 )
 
 func TestNormalizeRawAndEqual(t *testing.T) {

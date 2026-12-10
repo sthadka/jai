@@ -9,8 +9,8 @@ import (
 	"testing"
 
 	"github.com/mark3labs/mcp-go/mcp"
-	"github.com/sthadka/jai/v7/pkg/jira"
-	db "github.com/sthadka/jai/v7/pkg/store"
+	"github.com/sthadka/jai/v8/pkg/jira"
+	db "github.com/sthadka/jai/v8/pkg/store"
 )
 
 // insertTestIssue inserts a test issue into the database.

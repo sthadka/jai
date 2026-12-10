@@ -26,8 +26,8 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/sthadka/jai/v7/pkg/jql"
-	"github.com/sthadka/jai/v7/pkg/metrics/dashboard/specs"
+	"github.com/sthadka/jai/v8/pkg/jql"
+	"github.com/sthadka/jai/v8/pkg/metrics/dashboard/specs"
 	"gopkg.in/yaml.v3"
 )
 

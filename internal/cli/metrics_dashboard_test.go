@@ -3,8 +3,8 @@ package cli
 import (
 	"testing"
 
-	"github.com/sthadka/jai/v7/pkg/config"
-	"github.com/sthadka/jai/v7/pkg/metrics"
+	"github.com/sthadka/jai/v8/pkg/config"
+	"github.com/sthadka/jai/v8/pkg/metrics"
 )
 
 // TestDashboardCapabilitiesNilMetricsConfig is a regression test: dashboardCapabilities

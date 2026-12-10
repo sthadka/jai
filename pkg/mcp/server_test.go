@@ -9,11 +9,11 @@ import (
 	"testing"
 
 	"github.com/mark3labs/mcp-go/mcp"
-	"github.com/sthadka/jai/v7/pkg/config"
-	"github.com/sthadka/jai/v7/pkg/jira"
-	"github.com/sthadka/jai/v7/pkg/query"
-	db "github.com/sthadka/jai/v7/pkg/store"
-	synce "github.com/sthadka/jai/v7/pkg/sync"
+	"github.com/sthadka/jai/v8/pkg/config"
+	"github.com/sthadka/jai/v8/pkg/jira"
+	"github.com/sthadka/jai/v8/pkg/query"
+	db "github.com/sthadka/jai/v8/pkg/store"
+	synce "github.com/sthadka/jai/v8/pkg/sync"
 )
 
 // testServer creates a minimal Server instance for testing using a temp DB.

@@ -6,8 +6,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/sthadka/jai/v7/pkg/config"
-	"github.com/sthadka/jai/v7/pkg/store"
+	"github.com/sthadka/jai/v8/pkg/config"
+	"github.com/sthadka/jai/v8/pkg/store"
 )
 
 func seedBenchMetricsDB(b *testing.B, n int) (*store.DB, *Store, *Policy, time.Time) {

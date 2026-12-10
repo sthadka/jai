@@ -6,7 +6,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/sthadka/jai/v7/pkg/jira"
+	"github.com/sthadka/jai/v8/pkg/jira"
 )
 
 const (

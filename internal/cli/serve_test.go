@@ -12,10 +12,10 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
-	"github.com/sthadka/jai/v7/pkg/config"
-	"github.com/sthadka/jai/v7/pkg/core"
-	"github.com/sthadka/jai/v7/pkg/jira"
-	db "github.com/sthadka/jai/v7/pkg/store"
+	"github.com/sthadka/jai/v8/pkg/config"
+	"github.com/sthadka/jai/v8/pkg/core"
+	"github.com/sthadka/jai/v8/pkg/jira"
+	db "github.com/sthadka/jai/v8/pkg/store"
 )
 
 func TestServeStartsHTTPWhenJiraHangs(t *testing.T) {

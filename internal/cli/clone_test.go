@@ -6,7 +6,7 @@ import (
 	"reflect"
 	"testing"
 
-	db "github.com/sthadka/jai/v7/pkg/store"
+	db "github.com/sthadka/jai/v8/pkg/store"
 )
 
 func TestExtractCloneFields(t *testing.T) {

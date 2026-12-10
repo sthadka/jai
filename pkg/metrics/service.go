@@ -1,12 +1,13 @@
 package metrics
 
 import (
+	"context"
 	"strings"
 	"time"
 
-	"github.com/sthadka/jai/v7/pkg/clock"
-	"github.com/sthadka/jai/v7/pkg/config"
-	db "github.com/sthadka/jai/v7/pkg/store"
+	"github.com/sthadka/jai/v8/pkg/clock"
+	"github.com/sthadka/jai/v8/pkg/config"
+	db "github.com/sthadka/jai/v8/pkg/store"
 )
 
 // Service is the single query/result entry point shared by every consumer (CLI, MCP, TUI,
@@ -45,6 +46,14 @@ func (s *Service) Policy() *Policy { return s.pol }
 // provider fill the metric-specific data on a Result pre-populated with the common
 // envelope (basis, scope, as_of, taxonomy version, policies, freshness).
 func (s *Service) Compute(q Query) (*Result, error) {
+	return s.ComputeContext(context.Background(), q)
+}
+
+// ComputeContext runs Compute while respecting context cancellation.
+func (s *Service) ComputeContext(ctx context.Context, q Query) (*Result, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if q.Basis != "" && q.Basis != BasisSnapshot {
 		return nil, ErrUnsupportedBasis
 	}

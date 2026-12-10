@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/sthadka/jai/v7/pkg/config"
+	"github.com/sthadka/jai/v8/pkg/config"
 )
 
 func TestResolveTemplate(t *testing.T) {

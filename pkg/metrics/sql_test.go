@@ -4,8 +4,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/sthadka/jai/v7/pkg/config"
-	"github.com/sthadka/jai/v7/pkg/query"
+	"github.com/sthadka/jai/v8/pkg/config"
+	"github.com/sthadka/jai/v8/pkg/query"
 )
 
 // TestGenerateFragments_QuoteSafety verifies tenant values containing single

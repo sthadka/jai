@@ -3,7 +3,7 @@ package metrics
 import (
 	"testing"
 
-	db "github.com/sthadka/jai/v7/pkg/store"
+	db "github.com/sthadka/jai/v8/pkg/store"
 )
 
 // clSprint inserts a Sprint-membership changelog transition. from/to carry the full id/name

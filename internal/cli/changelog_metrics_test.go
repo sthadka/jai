@@ -4,10 +4,10 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/sthadka/jai/v7/pkg/config"
-	"github.com/sthadka/jai/v7/pkg/metrics"
-	"github.com/sthadka/jai/v7/pkg/query"
-	db "github.com/sthadka/jai/v7/pkg/store"
+	"github.com/sthadka/jai/v8/pkg/config"
+	"github.com/sthadka/jai/v8/pkg/metrics"
+	"github.com/sthadka/jai/v8/pkg/query"
+	db "github.com/sthadka/jai/v8/pkg/store"
 )
 
 // metricsTestConfig returns a config whose metrics: block maps a minimal

@@ -2,63 +2,79 @@ package output
 
 import (
 	"encoding/csv"
+	"io"
 	"strings"
 )
+
+// WriteCSV streams RFC 4180 CSV (header + rows) directly to w.
+func WriteCSV(w io.Writer, columns []string, rows [][]interface{}) error {
+	cw := csv.NewWriter(w)
+	if err := cw.Write(columns); err != nil {
+		return err
+	}
+	strRow := make([]string, len(columns))
+	for _, row := range rows {
+		if len(strRow) != len(row) {
+			strRow = make([]string, len(row))
+		}
+		for i, val := range row {
+			strRow[i] = ValueStr(val)
+		}
+		if err := cw.Write(strRow); err != nil {
+			return err
+		}
+	}
+	cw.Flush()
+	return cw.Error()
+}
 
 // CSV returns a CSV-formatted string (RFC 4180 compliant) with header and data rows.
 func CSV(columns []string, rows [][]interface{}) string {
 	var buf strings.Builder
-	w := csv.NewWriter(&buf)
-
-	// Write header.
-	if err := w.Write(columns); err != nil {
+	if err := WriteCSV(&buf, columns, rows); err != nil {
 		return ""
 	}
-
-	// Write data rows.
-	for _, row := range rows {
-		strRow := make([]string, len(row))
-		for i, val := range row {
-			strRow[i] = ValueStr(val)
-		}
-		if err := w.Write(strRow); err != nil {
-			return ""
-		}
-	}
-
-	w.Flush()
-	if err := w.Error(); err != nil {
-		return ""
-	}
-
 	return buf.String()
+}
+
+// WriteTSV streams tab-separated values directly to w.
+func WriteTSV(w io.Writer, columns []string, rows [][]interface{}) error {
+	for i, col := range columns {
+		if i > 0 {
+			if _, err := io.WriteString(w, "\t"); err != nil {
+				return err
+			}
+		}
+		if _, err := io.WriteString(w, escapeTSV(col)); err != nil {
+			return err
+		}
+	}
+	if _, err := io.WriteString(w, "\n"); err != nil {
+		return err
+	}
+	for _, row := range rows {
+		for i, val := range row {
+			if i > 0 {
+				if _, err := io.WriteString(w, "\t"); err != nil {
+					return err
+				}
+			}
+			if _, err := io.WriteString(w, escapeTSV(ValueStr(val))); err != nil {
+				return err
+			}
+		}
+		if _, err := io.WriteString(w, "\n"); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // TSV returns a tab-separated values string with header and data rows.
 // Tabs and newlines within values are replaced with spaces.
 func TSV(columns []string, rows [][]interface{}) string {
 	var buf strings.Builder
-
-	// Write header.
-	for i, col := range columns {
-		if i > 0 {
-			buf.WriteByte('\t')
-		}
-		buf.WriteString(escapeTSV(col))
-	}
-	buf.WriteByte('\n')
-
-	// Write data rows.
-	for _, row := range rows {
-		for i, val := range row {
-			if i > 0 {
-				buf.WriteByte('\t')
-			}
-			buf.WriteString(escapeTSV(ValueStr(val)))
-		}
-		buf.WriteByte('\n')
-	}
-
+	_ = WriteTSV(&buf, columns, rows)
 	return buf.String()
 }
 

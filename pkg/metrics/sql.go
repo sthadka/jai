@@ -4,7 +4,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/sthadka/jai/v7/pkg/config"
+	"github.com/sthadka/jai/v8/pkg/config"
 )
 
 // Generated fragment names. These are the shared SQL fragments (`jai snippet`)

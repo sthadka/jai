@@ -5,8 +5,8 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/sthadka/jai/v7/pkg/config"
-	db "github.com/sthadka/jai/v7/pkg/store"
+	"github.com/sthadka/jai/v8/pkg/config"
+	db "github.com/sthadka/jai/v8/pkg/store"
 )
 
 // SyncSprints fetches boards and sprints from the Jira Agile API and stores them in the DB.
