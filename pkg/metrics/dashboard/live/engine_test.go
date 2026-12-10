@@ -73,3 +73,54 @@ func waitForStderr(engine *Engine, substr string) bool {
 	}
 	return strings.Contains(engine.stderr.String(), substr)
 }
+
+func TestSyncBufferBounded64KiB(t *testing.T) {
+	var b syncBuffer
+	chunk := strings.Repeat("x", 1024)
+	for range 200 { // 200 KiB > 64 KiB cap
+		if _, err := b.Write([]byte(chunk)); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+	}
+	if got := len(b.String()); got > maxStderrBytes {
+		t.Fatalf("buffer grew to %d bytes, want <= %d", got, maxStderrBytes)
+	}
+	before := b.Len()
+	_, _ = b.Write([]byte("recent-error"))
+	if tail := b.TailFrom(before); tail != "recent-error" {
+		t.Fatalf("TailFrom = %q, want %q", tail, "recent-error")
+	}
+}
+
+func TestEngineTimeoutRespawnsCleanly(t *testing.T) {
+	dbPath := buildFixtureDB(t)
+	engine, err := NewEngine(EngineConfig{DBPath: dbPath, DoneResolutions: []string{"Done"}})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	t.Cleanup(func() { engine.Close() })
+
+	// Force a very short timeout and run a slow recursive query.
+	engine.mu.Lock()
+	engine.queryTimeout = 20 * time.Millisecond
+	engine.mu.Unlock()
+
+	_, err = engine.Query("SELECT count(*) FROM range(50000000) a, range(10) b")
+	if err == nil || !strings.Contains(err.Error(), "timed out") {
+		// If DuckDB finished in <20ms on fast hardware, skip the timeout assertion.
+		t.Skipf("query completed before 20ms timeout (err=%v)", err)
+	}
+
+	// Restore normal timeout; next query must lazily respawn and return clean rows.
+	engine.mu.Lock()
+	engine.queryTimeout = defaultQueryTimeout
+	engine.mu.Unlock()
+
+	rows, err := engine.Query("SELECT 42 AS answer")
+	if err != nil {
+		t.Fatalf("query after timeout respawn failed: %v", err)
+	}
+	if len(rows) != 1 || rows[0]["answer"] != float64(42) {
+		t.Fatalf("unexpected rows after respawn: %+v", rows)
+	}
+}

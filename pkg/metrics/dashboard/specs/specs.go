@@ -136,7 +136,13 @@ type Dashboard struct {
 
 // Embedded parses and returns the batteries-included default dashboards, in a
 // stable order (by embedded filename).
-func Embedded() ([]Dashboard, error) {
+var (
+	embeddedOnce sync.Once
+	embeddedDBs  []Dashboard
+	embeddedErr  error
+)
+
+func loadEmbedded() ([]Dashboard, error) {
 	entries, err := defaultsFS.ReadDir("dashboards")
 	if err != nil {
 		return nil, fmt.Errorf("read embedded dashboards: %w", err)
@@ -161,6 +167,19 @@ func Embedded() ([]Dashboard, error) {
 		d.Source = SourceEmbedded
 		out = append(out, d)
 	}
+	return out, nil
+}
+
+// Embedded parses and returns the embedded default dashboards (cached via sync.Once).
+func Embedded() ([]Dashboard, error) {
+	embeddedOnce.Do(func() {
+		embeddedDBs, embeddedErr = loadEmbedded()
+	})
+	if embeddedErr != nil {
+		return nil, embeddedErr
+	}
+	out := make([]Dashboard, len(embeddedDBs))
+	copy(out, embeddedDBs)
 	return out, nil
 }
 

@@ -566,3 +566,40 @@ func TestLiveNumberTileCurrentAndPrior(t *testing.T) {
 		t.Fatalf("prior slice=none must return at most one aggregate row, got %d", len(prows))
 	}
 }
+
+func TestQueryLRUCacheEvictionAndGenerationKey(t *testing.T) {
+	c := newQueryLRUCache(2)
+	k1 := queryCacheKey{gen: "1", params: QueryParams{Measure: "throughput"}}
+	k2 := queryCacheKey{gen: "1", params: QueryParams{Measure: "cycle_time"}}
+	k3 := queryCacheKey{gen: "2", params: QueryParams{Measure: "throughput"}}
+
+	c.Put(k1, "sql1", []map[string]any{{"n": 1}})
+	c.Put(k2, "sql2", []map[string]any{{"n": 2}})
+	// Touch k1 so k2 becomes LRU.
+	if sql, _, ok := c.Get(k1); !ok || sql != "sql1" {
+		t.Fatalf("expected k1 hit, got ok=%v sql=%q", ok, sql)
+	}
+	// Adding k3 evicts k2, preserves k1, and keeps gen "2" separate from gen "1".
+	c.Put(k3, "sql3", []map[string]any{{"n": 3}})
+	if _, _, ok := c.Get(k2); ok {
+		t.Fatal("expected k2 to be evicted")
+	}
+	if _, _, ok := c.Get(k1); !ok {
+		t.Fatal("expected k1 to remain cached")
+	}
+	if sql, _, ok := c.Get(k3); !ok || sql != "sql3" {
+		t.Fatalf("expected k3 hit, got ok=%v sql=%q", ok, sql)
+	}
+}
+
+func TestExplorePOSTBodyLimit(t *testing.T) {
+	srv := NewServer(nil, []string{"ENG"}, 1)
+	oversized := `{"sql":"SELECT '` + strings.Repeat("a", (1<<20)+1024) + `'"}`
+	req := httptest.NewRequest(http.MethodPost, "/explore/sql", strings.NewReader(oversized))
+	req.Header.Set("X-Jai-CSRF", srv.exploreToken())
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized POST status = %d, want %d (%s)", rec.Code, http.StatusRequestEntityTooLarge, rec.Body.String())
+	}
+}
