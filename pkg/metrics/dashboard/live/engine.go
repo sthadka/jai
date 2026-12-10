@@ -352,9 +352,10 @@ func (e *Engine) query(sql string) ([]map[string]any, error) {
 		rows []map[string]any
 		err  error
 	}
+	out := e.out
 	done := make(chan readResult, 1)
 	go func() {
-		rows, err := e.readUntilMarker()
+		rows, err := readUntilMarker(out)
 		done <- readResult{rows, err}
 	}()
 
@@ -370,24 +371,31 @@ func (e *Engine) query(sql string) ([]map[string]any, error) {
 		}
 		return r.rows, nil
 	case <-timer.C:
-		// Terminate the subprocess and close pipes so the reader goroutine
-		// unblocks and exits immediately, preventing both goroutine leaks and
-		// stdout stream desynchronization for subsequent queries.
-		e.killLocked()
+		// Close stdin and kill the child process first so stdout reaches EOF
+		// and the reader goroutine exits BEFORE cmd.Wait() (os/exec.StdoutPipe
+		// contract) and before e.out is cleared.
+		if e.stdin != nil {
+			_ = e.stdin.Close()
+			e.stdin = nil
+		}
+		if e.cmd != nil && e.cmd.Process != nil {
+			_ = e.cmd.Process.Kill()
+		}
 		<-done
+		e.killLocked()
 		return nil, errors.New("duckdb query timed out")
 	}
 }
 
 // readUntilMarker accumulates DuckDB's JSON output up to the sentinel line and
 // returns the decoded rows of the single preceding result array.
-func (e *Engine) readUntilMarker() ([]map[string]any, error) {
+func readUntilMarker(out *bufio.Reader) ([]map[string]any, error) {
 	// DuckDB's JSON mode prints a result array that may span multiple lines; the
 	// sentinel query always prints on its own single line. Accumulate every line
 	// up to the marker line, then decode the joined buffer as one JSON array.
 	var buf strings.Builder
 	for {
-		line, err := e.out.ReadString('\n')
+		line, err := out.ReadString('\n')
 		if line != "" {
 			if strings.TrimSpace(line) == markerLine {
 				trimmed := strings.TrimSpace(buf.String())

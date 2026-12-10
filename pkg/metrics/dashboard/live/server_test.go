@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // buildFixtureDB creates a minimal SQLite jai.db (via duckdb's sqlite writer)
@@ -601,5 +602,54 @@ func TestExplorePOSTBodyLimit(t *testing.T) {
 	srv.Handler().ServeHTTP(rec, req)
 	if rec.Code != http.StatusRequestEntityTooLarge {
 		t.Fatalf("oversized POST status = %d, want %d (%s)", rec.Code, http.StatusRequestEntityTooLarge, rec.Body.String())
+	}
+}
+
+func TestLiveQueryCacheInvalidatesOnGenerationAdvance(t *testing.T) {
+	dbPath := buildFixtureDB(t)
+	eng, err := NewEngine(EngineConfig{DBPath: dbPath, DoneResolutions: []string{"Done"}})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	t.Cleanup(func() { eng.Close() })
+	projects, err := FetchProjects(eng)
+	if err != nil {
+		t.Fatalf("FetchProjects: %v", err)
+	}
+	gen, err := FetchGeneration(eng)
+	if err != nil {
+		t.Fatalf("FetchGeneration: %v", err)
+	}
+	srv := NewServer(eng, projects, gen)
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+
+	url := ts.URL + "/q?measure=throughput&slice=project&cohort=delivered"
+
+	// First request populates cache for current generation.
+	status, body1 := getJSON(t, url)
+	if status != 200 {
+		t.Fatalf("first /q: status=%d body=%+v", status, body1)
+	}
+	// Second identical request hits cache and returns identical payload.
+	status, body2 := getJSON(t, url)
+	if status != 200 {
+		t.Fatalf("second /q: status=%d body=%+v", status, body2)
+	}
+	if len(body1["rows"].([]any)) != len(body2["rows"].([]any)) {
+		t.Fatalf("cached /q row count mismatch: %d vs %d", len(body1["rows"].([]any)), len(body2["rows"].([]any)))
+	}
+	// Simulate generation advance on Server: cache key changes so /q misses old
+	// generation entry and caches under the new generation.
+	srv.mu.Lock()
+	srv.generation = "999999"
+	srv.genCheckedAt = time.Now()
+	srv.mu.Unlock()
+	status, body3 := getJSON(t, url)
+	if status != 200 {
+		t.Fatalf("post-advance /q: status=%d body=%+v", status, body3)
+	}
+	if _, _, ok := srv.qCache.Get(queryCacheKey{gen: "999999", params: QueryParams{Measure: "throughput", Slice: "project", Cohort: "delivered"}}); !ok {
+		t.Fatal("expected /q response to be cached under new generation key 999999")
 	}
 }
