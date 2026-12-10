@@ -83,9 +83,25 @@ func WrapScalarFieldValue(jiraID, value string, resolve ResolveAccountID) (resul
 //   - option: {"value": item}.
 //   - anything else (e.g. labels / plain string arrays): the bare item.
 func WrapArrayItems(jiraID, itemType string, items []string, resolve ResolveAccountID) ([]interface{}, error) {
+	var memo map[string]string
+	memoResolve := resolve
+	if resolve != nil && itemType == "user" && len(items) > 1 {
+		memo = make(map[string]string, len(items))
+		memoResolve = func(v string) (string, error) {
+			if id, ok := memo[v]; ok {
+				return id, nil
+			}
+			id, err := resolve(v)
+			if err != nil {
+				return "", err
+			}
+			memo[v] = id
+			return id, nil
+		}
+	}
 	wrapped := make([]interface{}, len(items))
 	for i, item := range items {
-		w, err := wrapArrayItem(jiraID, itemType, item, resolve)
+		w, err := wrapArrayItem(jiraID, itemType, item, memoResolve)
 		if err != nil {
 			return nil, err
 		}

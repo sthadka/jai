@@ -357,8 +357,38 @@ func TestJQLIDResolverUsersAndChangelogPrecedence(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("InsertChangelog: %v", err)
 	}
+
 	name, ok, err = resolve("assignee", "5f8a00010002000300040006")
 	if err != nil || !ok || name != "Bob FromChangelog" {
 		t.Fatalf("changelog lookup = (%q, %v, %v), want (Bob FromChangelog, true, nil)", name, ok, err)
+	}
+}
+func TestBuildDepsTree_MaxDepthAndCycles(t *testing.T) {
+	database := setupLocalJQL(t)
+	for _, k := range []string{"D-1", "D-2", "D-3"} {
+		if err := database.UpsertIssue(&db.Issue{Key: k, Project: "D", Summary: "Sum " + k, Status: "Open"}, nil); err != nil {
+			t.Fatalf("UpsertIssue %s: %v", k, err)
+		}
+	}
+	// Cycle D-1 -> D-2 -> D-1, plus deeper D-2 -> D-3.
+	_ = database.UpsertIssueLinks("D-1", []db.IssueLink{{ID: "l1", IssueKey: "D-1", LinkType: "blocks", Direction: "outward", LinkedKey: "D-2"}})
+	_ = database.UpsertIssueLinks("D-2", []db.IssueLink{
+		{ID: "l2", IssueKey: "D-2", LinkType: "blocks", Direction: "outward", LinkedKey: "D-1"},
+		{ID: "l3", IssueKey: "D-2", LinkType: "blocks", Direction: "outward", LinkedKey: "D-3"},
+	})
+
+	// Depth 1: D-1 -> D-2, must NOT expand D-2's children.
+	tree1 := g.buildDepsTree("D-1", 1, map[string]bool{})
+	if len(tree1.Links) != 1 || tree1.Links[0].Target.Key != "D-2" {
+		t.Fatalf("depth=1 links = %+v, want [D-2]", tree1.Links)
+	}
+	if len(tree1.Links[0].Target.Links) != 0 {
+		t.Fatalf("depth=1 must not expand D-2 children, got %+v", tree1.Links[0].Target.Links)
+	}
+
+	// Depth 3: expands D-2 -> D-3 and terminates cycle D-2 -> D-1 cleanly.
+	tree3 := g.buildDepsTree("D-1", 3, map[string]bool{})
+	if len(tree3.Links) != 1 || len(tree3.Links[0].Target.Links) == 0 {
+		t.Fatalf("depth=3 expected D-2 children, got %+v", tree3)
 	}
 }

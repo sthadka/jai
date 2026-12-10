@@ -535,22 +535,26 @@ func (s *Server) setBulk(ctx context.Context, keys []string, fieldName, jiraID, 
 		}
 	}
 
+	var arrayOpVal interface{}
+	if operation != "set" {
+		var werr error
+		arrayOpVal, werr = fieldwrap.WrapArrayItem(jiraID, itemType, value, resolve)
+		if werr != nil {
+			return nil, fmt.Errorf("wrapping %s: %v", fieldName, werr)
+		}
+	}
+
 	var succeeded, failed int
 	for _, key := range keys {
 		if operation != "set" {
-			val, werr := fieldwrap.WrapArrayItem(jiraID, itemType, value, resolve)
-			if werr != nil {
-				failed++
-				continue
-			}
 			if queue {
-				payload, _ := json.Marshal(map[string]interface{}{"field": jiraID, "op": operation, "value": val})
+				payload, _ := json.Marshal(map[string]interface{}{"field": jiraID, "op": operation, "value": arrayOpVal})
 				if err := s.db.InsertPendingChange(key, "update_field", string(payload)); err != nil {
 					failed++
 					continue
 				}
 			} else {
-				if err := s.jira.UpdateFieldOp(ctx, key, jiraID, operation, val); err != nil {
+				if err := s.jira.UpdateFieldOp(ctx, key, jiraID, operation, arrayOpVal); err != nil {
 					failed++
 					continue
 				}
@@ -1342,29 +1346,9 @@ func (s *Server) handleJaiUpdate(ctx context.Context, req mcp.CallToolRequest) (
 	// Set fields
 	if args, ok := req.Params.Arguments.(map[string]interface{}); ok {
 		if setRaw, ok := args["set"]; ok {
-			if setFields, ok := setRaw.(map[string]interface{}); ok {
-				fieldsSet := 0
-				for field, valueRaw := range setFields {
-					value, _ := valueRaw.(string)
-					// Call jai_set for each field
-					setReq := mcp.CallToolRequest{
-						Params: mcp.CallToolParams{
-							Arguments: map[string]interface{}{
-								"keys":      issueKey,
-								"field":     field,
-								"value":     value,
-								"operation": "set",
-								"queue":     queue,
-							},
-						},
-					}
-					_, err := s.handleJaiSet(ctx, setReq)
-					if err == nil {
-						fieldsSet++
-					} else {
-						failed = append(failed, fmt.Sprintf("set_%s", field))
-					}
-				}
+			if setFields, ok := setRaw.(map[string]interface{}); ok && len(setFields) > 0 {
+				fieldsSet, setFailed := s.batchSetFields(ctx, issueKey, setFields, queue)
+				failed = append(failed, setFailed...)
 				operations["fields_set"] = fieldsSet
 			}
 		}
@@ -1419,4 +1403,123 @@ func (s *Server) handleJaiUpdate(ctx context.Context, req mcp.CallToolRequest) (
 		"operations": operations,
 		"failed":     failed,
 	})))), nil
+}
+
+// batchSetFields resolves field_map once, pushes all fields in a single Jira PUT
+// (when >1 field and not queued), and updates local SQLite in a single UPDATE.
+func (s *Server) batchSetFields(ctx context.Context, issueKey string, setFields map[string]interface{}, queue bool) (int, []string) {
+	var failed []string
+	fieldMap, err := s.db.FieldMapByJiraID()
+	if err != nil {
+		for field := range setFields {
+			failed = append(failed, fmt.Sprintf("set_%s", field))
+		}
+		return 0, failed
+	}
+	byName := make(map[string]*db.FieldMapping, len(fieldMap))
+	for _, f := range fieldMap {
+		byName[f.Name] = f
+	}
+	resolve := func(v string) (string, error) {
+		return s.jira.ResolveAccountID(ctx, v)
+	}
+
+	type item struct {
+		name       string
+		jiraID     string
+		payloadVal interface{}
+		localVal   string
+	}
+	batch := make([]item, 0, len(setFields))
+	for field, valueRaw := range setFields {
+		value, _ := valueRaw.(string)
+		fm, ok := byName[field]
+		if !ok {
+			failed = append(failed, fmt.Sprintf("set_%s", field))
+			continue
+		}
+		var payloadVal interface{} = value
+		localVal := value
+		if fm.Type == "array" {
+			items := fieldwrap.ParseArrayInput(value)
+			wrapped, werr := fieldwrap.WrapArrayItems(fm.JiraID, fm.ItemType, items, resolve)
+			if werr != nil {
+				failed = append(failed, fmt.Sprintf("set_%s", field))
+				continue
+			}
+			payloadVal = wrapped
+			j, _ := json.Marshal(items)
+			localVal = string(j)
+		} else if wrapped, ok, werr := fieldwrap.WrapScalarFieldValue(fm.JiraID, value, resolve); ok {
+			if werr != nil {
+				failed = append(failed, fmt.Sprintf("set_%s", field))
+				continue
+			}
+			payloadVal = wrapped
+		} else if jira.IsADFField(fm.JiraID, fm.Type) {
+			payloadVal = jira.MarkdownToADF(value)
+		}
+		batch = append(batch, item{name: field, jiraID: fm.JiraID, payloadVal: payloadVal, localVal: localVal})
+	}
+	if len(batch) == 0 {
+		return 0, failed
+	}
+
+	var succeeded []item
+	if queue {
+		_ = s.db.EnsurePendingChangesTable()
+		for _, it := range batch {
+			payload, _ := json.Marshal(map[string]interface{}{"field": it.jiraID, "value": it.payloadVal})
+			if err := s.db.InsertPendingChange(issueKey, "set_field", string(payload)); err != nil {
+				failed = append(failed, fmt.Sprintf("set_%s", it.name))
+				continue
+			}
+			succeeded = append(succeeded, it)
+		}
+	} else if len(batch) > 1 {
+		type multiFieldUpdater interface {
+			UpdateFields(ctx context.Context, issueKey string, fields map[string]interface{}) error
+		}
+		if mu, ok := s.jira.(multiFieldUpdater); ok {
+			fieldsPayload := make(map[string]interface{}, len(batch))
+			for _, it := range batch {
+				fieldsPayload[it.jiraID] = it.payloadVal
+			}
+			if err := mu.UpdateFields(ctx, issueKey, fieldsPayload); err != nil {
+				for _, it := range batch {
+					failed = append(failed, fmt.Sprintf("set_%s", it.name))
+				}
+			} else {
+				succeeded = batch
+			}
+		} else {
+			for _, it := range batch {
+				if err := s.jira.UpdateField(ctx, issueKey, it.jiraID, it.payloadVal); err != nil {
+					failed = append(failed, fmt.Sprintf("set_%s", it.name))
+				} else {
+					succeeded = append(succeeded, it)
+				}
+			}
+		}
+	} else {
+		it := batch[0]
+		if err := s.jira.UpdateField(ctx, issueKey, it.jiraID, it.payloadVal); err != nil {
+			failed = append(failed, fmt.Sprintf("set_%s", it.name))
+		} else {
+			succeeded = batch
+		}
+	}
+
+	if len(succeeded) > 0 {
+		setClauses := make([]string, 0, len(succeeded)+1)
+		args := make([]interface{}, 0, len(succeeded)+1)
+		for _, it := range succeeded {
+			setClauses = append(setClauses, fmt.Sprintf("%s = ?", it.name))
+			args = append(args, it.localVal)
+		}
+		setClauses = append(setClauses, "synced_at = datetime('now')")
+		args = append(args, issueKey)
+		_, _ = s.db.Exec("UPDATE issues SET "+strings.Join(setClauses, ", ")+" WHERE key = ?", args...)
+	}
+	return len(succeeded), failed
 }

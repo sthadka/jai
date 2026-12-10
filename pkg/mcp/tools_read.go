@@ -448,25 +448,13 @@ func jqlColumnsToAPIFields(cols []string) []string {
 
 // jqlIssueToRow extracts the requested columns from a live Jira issue.
 // This mirrors the CLI's jqlIssueToRow implementation.
-func jqlIssueToRow(issue interface{}, cols []string) ([]interface{}, error) {
-	// Type assertion to get the issue struct
-	type jiraIssue struct {
-		Key    string          `json:"key"`
-		Fields json.RawMessage `json:"fields"`
+func jqlIssueToRow(issue *jira.Issue, cols []string) ([]interface{}, error) {
+	if issue == nil {
+		return nil, fmt.Errorf("nil jira issue")
 	}
+	iss := issue
 
-	// Marshal and unmarshal to convert interface{} to our expected type
-	data, err := json.Marshal(issue)
-	if err != nil {
-		return nil, err
-	}
-
-	var iss jiraIssue
-	if err := json.Unmarshal(data, &iss); err != nil {
-		return nil, err
-	}
-
-	// Parse the fields JSON
+	// Parse the fields JSON directly from *jira.Issue (zero re-marshal).
 	type issueFields struct {
 		Summary        string                        `json:"summary"`
 		Status         *struct{ Name string }        `json:"status"`
