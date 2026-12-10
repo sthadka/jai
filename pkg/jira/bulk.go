@@ -3,6 +3,7 @@ package jira
 import (
 	"context"
 	"encoding/json"
+	"iter"
 	"net/url"
 	"strconv"
 	"strings"
@@ -83,44 +84,60 @@ func BulkFetchBatchLimit(fields, expand []string) int {
 	return BulkFetchScalarLimit
 }
 
+// BulkFetchIssuesIter streams POST /rest/api/3/issue/bulkfetch batches as they
+// arrive so callers can denormalize and persist without buffering all issues in RAM.
+func (c *Client) BulkFetchIssuesIter(ctx context.Context, idsOrKeys []string, opts BulkFetchIssuesOptions) iter.Seq2[*BulkFetchIssuesResult, error] {
+	return func(yield func(*BulkFetchIssuesResult, error) bool) {
+		if len(idsOrKeys) == 0 {
+			return
+		}
+		batchSize := BulkFetchBatchLimit(opts.Fields, opts.Expand)
+		for i := 0; i < len(idsOrKeys); i += batchSize {
+			if err := ctx.Err(); err != nil {
+				yield(nil, err)
+				return
+			}
+			end := i + batchSize
+			if end > len(idsOrKeys) {
+				end = len(idsOrKeys)
+			}
+			reqBody := map[string]any{
+				"issueIdsOrKeys": idsOrKeys[i:end],
+			}
+			if len(opts.Fields) > 0 {
+				reqBody["fields"] = opts.Fields
+			}
+			if len(opts.Expand) > 0 {
+				reqBody["expand"] = opts.Expand
+			}
+			if opts.FieldsByKeys {
+				reqBody["fieldsByKeys"] = true
+			}
+			var page BulkFetchIssuesResult
+			if err := c.postDecode(ctx, "/rest/api/3/issue/bulkfetch", reqBody, &page); err != nil {
+				yield(nil, err)
+				return
+			}
+			if !yield(&page, nil) {
+				return
+			}
+		}
+	}
+}
+
 // BulkFetchIssues fetches issues by numeric ID or key via
 // POST /rest/api/3/issue/bulkfetch, bypassing JQL eventual-consistency index lag
 // and resolving moved/renamed keys automatically. Input slices larger than
 // BulkFetchBatchLimit(opts.Fields, opts.Expand) are transparently chunked.
 func (c *Client) BulkFetchIssues(ctx context.Context, idsOrKeys []string, opts BulkFetchIssuesOptions) (*BulkFetchIssuesResult, error) {
 	result := &BulkFetchIssuesResult{}
-	if len(idsOrKeys) == 0 {
-		return result, nil
-	}
-
-	batchSize := BulkFetchBatchLimit(opts.Fields, opts.Expand)
-	for i := 0; i < len(idsOrKeys); i += batchSize {
-		end := i + batchSize
-		if end > len(idsOrKeys) {
-			end = len(idsOrKeys)
-		}
-
-		reqBody := map[string]any{
-			"issueIdsOrKeys": idsOrKeys[i:end],
-		}
-		if len(opts.Fields) > 0 {
-			reqBody["fields"] = opts.Fields
-		}
-		if len(opts.Expand) > 0 {
-			reqBody["expand"] = opts.Expand
-		}
-		if opts.FieldsByKeys {
-			reqBody["fieldsByKeys"] = true
-		}
-
-		var page BulkFetchIssuesResult
-		if err := c.postDecode(ctx, "/rest/api/3/issue/bulkfetch", reqBody, &page); err != nil {
+	for page, err := range c.BulkFetchIssuesIter(ctx, idsOrKeys, opts) {
+		if err != nil {
 			return nil, err
 		}
 		result.Issues = append(result.Issues, page.Issues...)
 		result.IssueErrors = append(result.IssueErrors, page.IssueErrors...)
 	}
-
 	return result, nil
 }
 

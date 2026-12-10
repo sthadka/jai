@@ -726,7 +726,10 @@ type Board struct {
 
 // SprintResponse is the response from GET /rest/agile/1.0/board/{boardId}/sprint.
 type SprintResponse struct {
-	Values []Sprint `json:"values"`
+	StartAt    int      `json:"startAt"`
+	MaxResults int      `json:"maxResults"`
+	IsLast     bool     `json:"isLast"`
+	Values     []Sprint `json:"values"`
 }
 
 // Sprint represents a Jira sprint.
@@ -742,7 +745,10 @@ type Sprint struct {
 
 // SprintIssuesResponse is the response from GET /rest/agile/1.0/sprint/{sprintId}/issue.
 type SprintIssuesResponse struct {
-	Issues []*Issue `json:"issues"`
+	StartAt    int      `json:"startAt"`
+	MaxResults int      `json:"maxResults"`
+	Total      int      `json:"total"`
+	Issues     []*Issue `json:"issues"`
 }
 
 // BoardConfiguration is the subset of GET /rest/agile/1.0/board/{id}/configuration

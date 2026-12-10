@@ -148,7 +148,7 @@ func (c *Client) del(ctx context.Context, path string) error {
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer drainAndClose(resp.Body)
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		b, _ := io.ReadAll(resp.Body)
 		if authErr := authError(resp.StatusCode, b); authErr != nil {
@@ -168,7 +168,7 @@ func (c *Client) put(ctx context.Context, path string, body interface{}) error {
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer drainAndClose(resp.Body)
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		b, _ := io.ReadAll(resp.Body)
 		if authErr := authError(resp.StatusCode, b); authErr != nil {
@@ -188,7 +188,7 @@ func (c *Client) post(ctx context.Context, path string, body interface{}) error 
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer drainAndClose(resp.Body)
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		b, _ := io.ReadAll(resp.Body)
 		if authErr := authError(resp.StatusCode, b); authErr != nil {

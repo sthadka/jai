@@ -3,6 +3,7 @@ package sync
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -150,25 +151,96 @@ func (e *Engine) resolveReconcileFields(fields []string) ([]reconcileField, map[
 	if err != nil {
 		return nil, nil, fmt.Errorf("loading field map: %w", err)
 	}
-	colToJiraID := map[string]string{}
+	colToField := map[string]*db.FieldMapping{}
 	for _, f := range fieldMap {
-		colToJiraID[f.Name] = f.JiraID
+		colToField[f.Name] = f
 	}
 	var resolved []reconcileField
 	for _, col := range fields {
-		jiraID, ok := colToJiraID[col]
+		fm, ok := colToField[col]
 		if !ok {
 			e.warnf("  ⚠ reconcile: unknown field %q (not in field_map), skipping\n", col)
 			continue
 		}
-		resolved = append(resolved, reconcileField{col: col, jiraID: jiraID})
+		resolved = append(resolved, reconcileField{
+			col:      col,
+			jiraID:   fm.JiraID,
+			isColumn: fm.IsColumn,
+			typ:      fm.Type,
+		})
 	}
 	return resolved, fieldMap, nil
 }
 
 type reconcileField struct {
-	col    string
-	jiraID string
+	col      string
+	jiraID   string
+	isColumn bool
+	typ      string
+}
+
+// canUseColumnFastPath reports whether every reconciled field is a promoted
+// scalar text column on issues that can be compared directly without reading
+// full raw_json blobs from issue_blobs.
+func canUseColumnFastPath(resolved []reconcileField) bool {
+	if len(resolved) == 0 {
+		return false
+	}
+	for _, rf := range resolved {
+		if !rf.isColumn || rf.col == "" {
+			return false
+		}
+		switch rf.typ {
+		case "string", "rank", "option":
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func (e *Engine) fetchStoredColumns(keys []string, resolved []reconcileField) (map[string][]string, error) {
+	if len(keys) == 0 {
+		return nil, nil
+	}
+	cols := make([]string, len(resolved)+1)
+	cols[0] = "key"
+	for i, rf := range resolved {
+		cols[i+1] = `"` + strings.ReplaceAll(rf.col, `"`, `""`) + `"`
+	}
+	ph := make([]string, len(keys))
+	args := make([]any, len(keys))
+	for i, k := range keys {
+		ph[i] = "?"
+		args[i] = k
+	}
+	q := fmt.Sprintf("SELECT %s FROM issues WHERE key IN (%s)", strings.Join(cols, ", "), strings.Join(ph, ", "))
+	rows, err := e.db.ReadDB().Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string][]string, len(keys))
+	dest := make([]any, len(resolved)+1)
+	var key string
+	vals := make([]sql.NullString, len(resolved))
+	dest[0] = &key
+	for i := range resolved {
+		dest[i+1] = &vals[i]
+	}
+	for rows.Next() {
+		if err := rows.Scan(dest...); err != nil {
+			return nil, err
+		}
+		rowVals := make([]string, len(resolved))
+		for i, v := range vals {
+			if v.Valid {
+				rowVals[i] = v.String
+			}
+		}
+		out[key] = rowVals
+	}
+	return out, rows.Err()
 }
 
 // reconcileScope describes one reconcile-pass target: the freshness key under
@@ -247,6 +319,40 @@ func (e *Engine) reconcileScan(ctx context.Context, sc reconcileScope, resolved 
 			var ff map[string]json.RawMessage
 			_ = json.Unmarshal(apiIssue.Fields, &ff)
 			fresh[apiIssue.Key] = ff
+		}
+		if canUseColumnFastPath(resolved) {
+			storedCols, err := e.fetchStoredColumns(keys, resolved)
+			if err == nil {
+				for _, key := range keys {
+					cur := storedCols[key]
+					var drifted bool
+					for i, rf := range resolved {
+						var storedVal string
+						if i < len(cur) {
+							storedVal = cur[i]
+						}
+						freshVal := ""
+						if v := extractFieldValue(fresh[key][rf.jiraID], rf.typ); v != nil {
+							freshVal = fmt.Sprint(v)
+						}
+						if freshVal != storedVal {
+							drifted = true
+							break
+						}
+					}
+					if !drifted {
+						continue
+					}
+					changedKeys = append(changedKeys, key)
+					vals := make(map[string]json.RawMessage, len(resolved))
+					for _, rf := range resolved {
+						vals[rf.jiraID] = fresh[key][rf.jiraID]
+					}
+					changedVals[key] = vals
+				}
+				ch <- ReconcileProgress{Source: sc.key, Fields: cols, Scanned: scanned, Changed: len(changedKeys)}
+				continue
+			}
 		}
 
 		stored, err := e.db.GetIssuesRawJSON(keys)
@@ -526,6 +632,9 @@ func parseIssueFields(rawJSON string) map[string]json.RawMessage {
 // rawFieldEqual compares two raw JSON field values for semantic equality,
 // treating missing and JSON null as equivalent to absent.
 func rawFieldEqual(a, b json.RawMessage) bool {
+	if bytes.Equal(a, b) {
+		return true
+	}
 	an := normalizeRaw(a)
 	bn := normalizeRaw(b)
 	return bytes.Equal(an, bn)

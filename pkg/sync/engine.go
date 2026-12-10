@@ -2,6 +2,7 @@ package sync
 
 import (
 	"context"
+	"iter"
 	"fmt"
 	"regexp"
 	"strings"
@@ -615,7 +616,29 @@ func (e *Engine) syncSource(ctx context.Context, src config.SyncSource, full, re
 	// Emit an initial event so the display knows we're resuming and carries the JQL.
 	ch <- Progress{Project: src.Name, ResumedFrom: resumedFrom, JQL: jql}
 
-	for page, err := range e.client.SearchAll(ctx, jql, fields) {
+	type searchPage struct {
+		issues []*jira.Issue
+		err    error
+	}
+	fetchCtx, cancelFetch := context.WithCancel(ctx)
+	defer cancelFetch()
+	pageCh := make(chan searchPage, 1)
+	go func() {
+		defer close(pageCh)
+		for page, err := range e.client.SearchAll(fetchCtx, jql, fields) {
+			select {
+			case pageCh <- searchPage{issues: page, err: err}:
+			case <-fetchCtx.Done():
+				return
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+
+	for sp := range pageCh {
+		page, err := sp.issues, sp.err
 		if err != nil {
 			// Save cursor so the next --resume can pick up here.
 			if full && lastUpdated != "" {
@@ -887,14 +910,30 @@ func (e *Engine) SyncChangelogsWithOptions(ctx context.Context, sourceFilter str
 
 			var mu sync.Mutex
 			emit := func() { ch <- ChangelogProgress{Total: total, Synced: synced, Skipped: skipped} }
-			store := func(batch []string, entries []jira.BulkChangelogEntry) {
-				dbEntries := ExtractBulkChangelog(entries, idToKey)
-				if err := e.db.InsertChangelogBatch(dbEntries); err != nil {
-					mu.Lock()
-					skipped += len(batch)
-					emit()
-					mu.Unlock()
-					return
+			type streamingBulkChangelogClient interface {
+				BulkFetchChangelogsIter(ctx context.Context, keys []string, opts jira.BulkChangelogOptions) iter.Seq2[[]jira.BulkChangelogEntry, error]
+			}
+			streamClient, hasStream := e.client.(streamingBulkChangelogClient)
+			fetchAndStore := func(batch []string) error {
+				if hasStream {
+					for page, err := range streamClient.BulkFetchChangelogsIter(ctx, batch, bulkOpts) {
+						if err != nil {
+							return err
+						}
+						dbEntries := ExtractBulkChangelog(page, idToKey)
+						if err := e.db.InsertChangelogBatch(dbEntries); err != nil {
+							return err
+						}
+					}
+				} else {
+					entries, err := e.client.BulkFetchChangelogsWithOptions(ctx, batch, bulkOpts)
+					if err != nil {
+						return err
+					}
+					dbEntries := ExtractBulkChangelog(entries, idToKey)
+					if err := e.db.InsertChangelogBatch(dbEntries); err != nil {
+						return err
+					}
 				}
 				if isFullHistory {
 					_ = e.db.MarkChangelogFullSynced(batch)
@@ -905,28 +944,24 @@ func (e *Engine) SyncChangelogsWithOptions(ctx context.Context, sourceFilter str
 				synced += len(batch)
 				emit()
 				mu.Unlock()
+				return nil
 			}
 			process := func(batch []string) {
-				entries, err := e.client.BulkFetchChangelogsWithOptions(ctx, batch, bulkOpts)
-				if err != nil {
+				if err := fetchAndStore(batch); err != nil {
 					mu.Lock()
 					skipped += len(batch)
 					emit()
 					mu.Unlock()
-					return
 				}
-				store(batch, entries)
 			}
 
 			// Fetch the first batch synchronously: a failure here means the bulk
 			// endpoint is unavailable, so fall back to per-issue for everything
 			// rather than firing every batch at a doomed call.
-			entries, err := e.client.BulkFetchChangelogsWithOptions(ctx, batches[0], bulkOpts)
-			if err != nil {
+			if err := fetchAndStore(batches[0]); err != nil {
 				bulkFailed = true
 				fallbackKeys = append(fallbackKeys, bulkKeys...)
 			} else {
-				store(batches[0], entries)
 				// Fan the remaining batches across a bounded worker pool.
 				jobs := make(chan []string)
 				var wg sync.WaitGroup
