@@ -1,14 +1,15 @@
 package query
 
 import (
+	"context"
 	"fmt"
 	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
-	"github.com/sthadka/jai/v7/pkg/config"
-	db "github.com/sthadka/jai/v7/pkg/store"
+	"github.com/sthadka/jai/v8/pkg/config"
+	db "github.com/sthadka/jai/v8/pkg/store"
 )
 
 // paramVarRe matches parameterized template variables like {{days_ago:14}}.
@@ -42,48 +43,70 @@ func New(database db.Store, cfg *config.Config) *Engine {
 // Only SELECT and WITH (CTE) statements are permitted; write operations
 // are rejected to protect the local database from accidental mutation.
 func (e *Engine) Execute(sql string, args ...interface{}) (*Results, error) {
-	resolved, err := e.resolveTemplates(sql)
-	if err != nil {
-		return nil, fmt.Errorf("template resolution: %w", err)
-	}
-	if err := requireReadOnly(resolved); err != nil {
-		return nil, err
-	}
+	return e.ExecuteContext(context.Background(), sql, args...)
+}
 
-	rows, err := e.db.ReadDB().Query(resolved, args...)
-	if err != nil {
-		return nil, fmt.Errorf("query error: %w", err)
-	}
-	defer rows.Close()
-
-	cols, err := rows.Columns()
-	if err != nil {
-		return nil, err
-	}
-
+// ExecuteContext runs a SQL query with template variable resolution and context
+// cancellation. Only SELECT and WITH (CTE) statements are permitted.
+func (e *Engine) ExecuteContext(ctx context.Context, sql string, args ...interface{}) (*Results, error) {
+	var cols []string
 	var resultRows [][]interface{}
-	for rows.Next() {
-		vals := make([]interface{}, len(cols))
-		ptrs := make([]interface{}, len(cols))
-		for i := range vals {
-			ptrs[i] = &vals[i]
+	err := e.QueryEachContext(ctx, sql, args, func(c []string, row []interface{}) error {
+		if cols == nil {
+			cols = c
 		}
-		if err := rows.Scan(ptrs...); err != nil {
-			return nil, err
-		}
-		row := make([]interface{}, len(cols))
-		copy(row, vals)
-		resultRows = append(resultRows, row)
-	}
-	if err := rows.Err(); err != nil {
+		cp := make([]interface{}, len(row))
+		copy(cp, row)
+		resultRows = append(resultRows, cp)
+		return nil
+	})
+	if err != nil {
 		return nil, err
 	}
-
 	return &Results{
 		Columns: cols,
 		Rows:    resultRows,
 		Count:   len(resultRows),
 	}, nil
+}
+
+// QueryEachContext streams rows from a read-only SQL query to fn one row at a
+// time, hoisting scan pointer slices outside the rows.Next() loop. The row slice
+// passed to fn is reused across iterations; callers retaining rows must copy it.
+func (e *Engine) QueryEachContext(ctx context.Context, sql string, args []interface{}, fn func(cols []string, row []interface{}) error) error {
+	resolved, err := e.resolveTemplates(sql)
+	if err != nil {
+		return fmt.Errorf("template resolution: %w", err)
+	}
+	if err := requireReadOnly(resolved); err != nil {
+		return err
+	}
+
+	rows, err := e.db.ReadDB().QueryContext(ctx, resolved, args...)
+	if err != nil {
+		return fmt.Errorf("query error: %w", err)
+	}
+	defer rows.Close()
+
+	cols, err := rows.Columns()
+	if err != nil {
+		return err
+	}
+
+	vals := make([]interface{}, len(cols))
+	ptrs := make([]interface{}, len(cols))
+	for i := range vals {
+		ptrs[i] = &vals[i]
+	}
+	for rows.Next() {
+		if err := rows.Scan(ptrs...); err != nil {
+			return err
+		}
+		if err := fn(cols, vals); err != nil {
+			return err
+		}
+	}
+	return rows.Err()
 }
 
 // requireReadOnly returns an error if sql is not a SELECT or WITH statement.

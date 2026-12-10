@@ -8,7 +8,7 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
-	synce "github.com/sthadka/jai/v7/pkg/sync"
+	synce "github.com/sthadka/jai/v8/pkg/sync"
 )
 
 var syncFull bool

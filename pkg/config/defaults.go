@@ -80,10 +80,6 @@ AND status_category != 'Done'
 ORDER BY priority DESC, updated DESC`,
 			Columns:       []string{"key", "summary", "status", "priority"},
 			StatusSummary: true,
-			ColorRules: []ColorRule{
-				{Field: "priority", Condition: "equals", Value: "Blocker", Color: "#dd4444"},
-				{Field: "priority", Condition: "equals", Value: "Critical", Color: "#ff8800"},
-			},
 		},
 		{
 			Name:  "recent-updates",
@@ -114,9 +110,6 @@ WHERE status_category = 'In Progress'
 AND updated < datetime('now', '-28 days')
 ORDER BY updated ASC`,
 			Columns: []string{"key", "summary", "status", "assignee", "updated"},
-			ColorRules: []ColorRule{
-				{Field: "updated", Condition: "older_than", Value: "28d", Color: "#dd4444"},
-			},
 		},
 	}
 }

@@ -9,8 +9,8 @@ import (
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
-	"github.com/sthadka/jai/v7/pkg/metrics"
-	"github.com/sthadka/jai/v7/pkg/output"
+	"github.com/sthadka/jai/v8/pkg/metrics"
+	"github.com/sthadka/jai/v8/pkg/output"
 )
 
 // metricsTimeoutCap bounds every metric computation so a heavy/unbounded query
@@ -175,7 +175,7 @@ func computeMetricBounded(ctx context.Context, svc *metrics.Service, q metrics.Q
 	}
 	ch := make(chan outcome, 1)
 	go func() {
-		r, err := svc.Compute(q)
+		r, err := svc.ComputeContext(ctx, q)
 		ch <- outcome{r, err}
 	}()
 	select {

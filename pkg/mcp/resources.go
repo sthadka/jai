@@ -398,15 +398,23 @@ func (s *Server) handleQueryResource(ctx context.Context, req mcp.ReadResourceRe
 		return nil, fmt.Errorf("decode SQL: %w", err)
 	}
 
-	results, err := s.query.Execute(sql)
+	const maxResourceRows = 500
+	results, err := s.query.ExecuteContext(ctx, sql)
 	if err != nil {
 		return nil, fmt.Errorf("execute query: %w", err)
 	}
+	truncated := false
+	rows := results.Rows
+	if len(rows) > maxResourceRows {
+		rows = rows[:maxResourceRows]
+		truncated = true
+	}
 
 	result := map[string]interface{}{
-		"columns": results.Columns,
-		"rows":    results.Rows,
-		"count":   len(results.Rows),
+		"columns":   results.Columns,
+		"rows":      rows,
+		"count":     len(rows),
+		"truncated": truncated,
 	}
 
 	data, err := json.Marshal(result)

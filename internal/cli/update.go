@@ -8,11 +8,11 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
-	"github.com/sthadka/jai/v7/pkg/fieldwrap"
-	"github.com/sthadka/jai/v7/pkg/jira"
-	"github.com/sthadka/jai/v7/pkg/output"
-	db "github.com/sthadka/jai/v7/pkg/store"
-	synce "github.com/sthadka/jai/v7/pkg/sync"
+	"github.com/sthadka/jai/v8/pkg/fieldwrap"
+	"github.com/sthadka/jai/v8/pkg/jira"
+	"github.com/sthadka/jai/v8/pkg/output"
+	db "github.com/sthadka/jai/v8/pkg/store"
+	synce "github.com/sthadka/jai/v8/pkg/sync"
 )
 
 var (

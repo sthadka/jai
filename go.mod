@@ -1,4 +1,4 @@
-module github.com/sthadka/jai/v7
+module github.com/sthadka/jai/v8
 
 go 1.27.4
 

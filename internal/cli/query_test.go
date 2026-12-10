@@ -6,11 +6,11 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/sthadka/jai/v7/pkg/config"
-	"github.com/sthadka/jai/v7/pkg/jira"
-	"github.com/sthadka/jai/v7/pkg/jql"
-	"github.com/sthadka/jai/v7/pkg/query"
-	db "github.com/sthadka/jai/v7/pkg/store"
+	"github.com/sthadka/jai/v8/pkg/config"
+	"github.com/sthadka/jai/v8/pkg/jira"
+	"github.com/sthadka/jai/v8/pkg/jql"
+	"github.com/sthadka/jai/v8/pkg/query"
+	db "github.com/sthadka/jai/v8/pkg/store"
 )
 
 // TestJQLIssueToRow_DescriptionPreservesLinks guards the JQL path against the

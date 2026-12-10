@@ -3,7 +3,7 @@ package main
 import (
 	"os"
 
-	"github.com/sthadka/jai/v7/internal/cli"
+	"github.com/sthadka/jai/v8/internal/cli"
 )
 
 func main() {

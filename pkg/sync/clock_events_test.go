@@ -4,7 +4,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/sthadka/jai/v7/pkg/clock"
+	"github.com/sthadka/jai/v8/pkg/clock"
 )
 
 // WithClock must make the engine's notion of "now" deterministic.

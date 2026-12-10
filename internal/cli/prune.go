@@ -7,8 +7,8 @@ import (
 	"strings"
 
 	"github.com/spf13/cobra"
-	"github.com/sthadka/jai/v7/pkg/output"
-	"github.com/sthadka/jai/v7/pkg/query"
+	"github.com/sthadka/jai/v8/pkg/output"
+	"github.com/sthadka/jai/v8/pkg/query"
 )
 
 var pruneYes bool

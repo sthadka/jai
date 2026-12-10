@@ -6,8 +6,8 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
-	mcpkg "github.com/sthadka/jai/v7/pkg/mcp"
-	synce "github.com/sthadka/jai/v7/pkg/sync"
+	mcpkg "github.com/sthadka/jai/v8/pkg/mcp"
+	synce "github.com/sthadka/jai/v8/pkg/sync"
 )
 
 var serveCmd = &cobra.Command{

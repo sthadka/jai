@@ -10,11 +10,11 @@ import (
 	"unicode/utf8"
 
 	"github.com/spf13/cobra"
-	"github.com/sthadka/jai/v7/internal/cli/configloader"
-	"github.com/sthadka/jai/v7/pkg/config"
-	"github.com/sthadka/jai/v7/pkg/jira"
-	db "github.com/sthadka/jai/v7/pkg/store"
-	synce "github.com/sthadka/jai/v7/pkg/sync"
+	"github.com/sthadka/jai/v8/internal/cli/configloader"
+	"github.com/sthadka/jai/v8/pkg/config"
+	"github.com/sthadka/jai/v8/pkg/jira"
+	db "github.com/sthadka/jai/v8/pkg/store"
+	synce "github.com/sthadka/jai/v8/pkg/sync"
 )
 
 // ── ANSI helpers ──────────────────────────────────────────────────────────────

@@ -11,7 +11,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/sthadka/jai/v7/pkg/clock"
+	"github.com/sthadka/jai/v8/pkg/clock"
 )
 
 // ErrFullRebuildRequired is returned by Incremental when no compatible active

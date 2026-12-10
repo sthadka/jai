@@ -4,8 +4,8 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/sthadka/jai/v7/pkg/jira"
-	db "github.com/sthadka/jai/v7/pkg/store"
+	"github.com/sthadka/jai/v8/pkg/jira"
+	db "github.com/sthadka/jai/v8/pkg/store"
 )
 
 // DetectDeletions identifies issues that exist locally but not in Jira and

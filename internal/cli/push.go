@@ -5,7 +5,7 @@ import (
 	"fmt"
 
 	"github.com/spf13/cobra"
-	synce "github.com/sthadka/jai/v7/pkg/sync"
+	synce "github.com/sthadka/jai/v8/pkg/sync"
 )
 
 var pushCmd = &cobra.Command{

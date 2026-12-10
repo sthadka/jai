@@ -1,10 +1,12 @@
 package metrics
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
 	"syscall"
+	"time"
 )
 
 // lockFileName is the sidecar advisory-lock file kept next to the SQLite database.
@@ -35,6 +37,33 @@ type BuildLock struct {
 // stale facts over a newer incremental update.
 func AcquireLock(dbPath string) (*BuildLock, error) {
 	return acquire(dbPath, syscall.LOCK_EX)
+}
+
+// AcquireLockContext acquires the exclusive advisory lock while respecting ctx.
+func AcquireLockContext(ctx context.Context, dbPath string) (*BuildLock, error) {
+	wait := 5 * time.Millisecond
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		l, ok, err := TryAcquireLock(dbPath)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			return l, nil
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+		if wait < 50*time.Millisecond {
+			wait *= 2
+		}
+	}
 }
 
 // TryAcquireLock attempts a non-blocking exclusive acquire. ok is false (with a nil

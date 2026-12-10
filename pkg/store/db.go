@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"strings"
 
 	sqlite3 "github.com/mattn/go-sqlite3"
@@ -36,16 +37,33 @@ func readPoolMaxConns() int {
 	return min(8, max(4, runtime.NumCPU()))
 }
 
+// OpenOptions configures SQLite connection behavior for OpenWithOptions.
+type OpenOptions struct {
+	ReadOnly            bool
+	DisableReadPool     bool
+	SkipOptimizeOnClose bool
+}
+
 // DB wraps a SQLite database connection with a single-writer pool (the
-// embedded *sql.DB) and a separate multi-connection read-only pool for
-// concurrent WAL readers.
+// embedded *sql.DB) and a lazily-initialized multi-connection read-only pool
+// for concurrent WAL readers.
 type DB struct {
 	*sql.DB
-	readDB *sql.DB
+	path                string
+	disableReadPool     bool
+	skipOptimizeOnClose bool
+	readOnce            sync.Once
+	readDB              *sql.DB
 }
 
 // Open opens (or creates) the SQLite database at path, applies WAL pragmas, and runs migrations.
 func Open(path string) (*DB, error) {
+	return OpenWithOptions(path, OpenOptions{})
+}
+
+// OpenWithOptions opens the SQLite database at path with configurable pool and
+// lifecycle options.
+func OpenWithOptions(path string, opts OpenOptions) (*DB, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return nil, fmt.Errorf("creating db directory: %w", err)
 	}
@@ -58,52 +76,57 @@ func Open(path string) (*DB, error) {
 	// Limit to one connection to avoid WAL write conflicts.
 	sqlDB.SetMaxOpenConns(1)
 
-	db := &DB{DB: sqlDB}
+	db := &DB{
+		DB:                  sqlDB,
+		path:                path,
+		disableReadPool:     opts.DisableReadPool || path == ":memory:",
+		skipOptimizeOnClose: opts.SkipOptimizeOnClose,
+	}
 
 	if err := db.applyPragmas(); err != nil {
 		sqlDB.Close()
 		return nil, err
 	}
 
-	if err := db.Migrate(); err != nil {
-		sqlDB.Close()
-		return nil, fmt.Errorf("running migrations: %w", err)
-	}
-
-	// Ensure DB file permissions are 0600.
-	_ = os.Chmod(path, 0600)
-
-	if path == ":memory:" {
-		db.readDB = sqlDB
-	} else {
-		readDB, err := openReadPool(path)
-		if err != nil {
+	if !opts.ReadOnly {
+		if err := db.Migrate(); err != nil {
 			sqlDB.Close()
-			return nil, err
+			return nil, fmt.Errorf("running migrations: %w", err)
 		}
-		db.readDB = readDB
+		_ = os.Chmod(path, 0600)
 	}
 
 	return db, nil
 }
 
-// ReadDB returns the read-only SQLite connection pool for concurrent WAL reads.
-// Falls back to the primary *sql.DB if no separate read pool was initialized.
+// ReadDB returns the read-only SQLite connection pool for concurrent WAL reads,
+// initializing it lazily on first use. Falls back to the primary *sql.DB if
+// DisableReadPool is set or the database is in-memory.
 func (db *DB) ReadDB() *sql.DB {
+	if db.disableReadPool {
+		return db.DB
+	}
+	db.readOnce.Do(func() {
+		if rdb, err := openReadPool(db.path); err == nil {
+			db.readDB = rdb
+		}
+	})
 	if db.readDB != nil {
 		return db.readDB
 	}
 	return db.DB
 }
 
-// Close closes the read-only pool (if distinct), runs PRAGMA optimize, and
-// closes the writer connection so SQLite can cleanly checkpoint WAL on shutdown.
+// Close closes the read-only pool (if distinct), optionally runs PRAGMA optimize,
+// and closes the writer connection so SQLite can cleanly checkpoint WAL on shutdown.
 func (db *DB) Close() error {
 	var readErr error
 	if db.readDB != nil && db.readDB != db.DB {
 		readErr = db.readDB.Close()
 	}
-	_ = db.Optimize()
+	if !db.skipOptimizeOnClose {
+		_ = db.Optimize()
+	}
 	writeErr := db.DB.Close()
 	return errors.Join(readErr, writeErr)
 }

@@ -30,34 +30,10 @@ type Config struct {
 	Me          string            `yaml:"me"`
 	Team        string            `yaml:"team"`
 	SyncSources []SyncSource      `yaml:"sync_sources"`
-	Hierarchy   HierarchyConfig   `yaml:"hierarchy"`
-	Detail      DetailConfig      `yaml:"detail"`
 	Templates   map[string]string `yaml:"templates"`
 	Snippets    map[string]string `yaml:"snippets"`
 	MCP         MCPConfig         `yaml:"mcp"`
 	Metrics     *MetricsConfig    `yaml:"metrics"`
-}
-
-// HierarchyLevel defines one level in the issue hierarchy.
-type HierarchyLevel struct {
-	Name string `yaml:"name"`
-	JQL  string `yaml:"jql"`
-}
-
-// HierarchyConfig defines the hierarchy tree view.
-// From/To are level names; levels between them (inclusive) are shown.
-type HierarchyConfig struct {
-	Levels []HierarchyLevel `yaml:"levels"`
-	From   string           `yaml:"from"` // topmost level name to display
-	To     string           `yaml:"to"`   // bottommost level name to display
-}
-
-// DetailConfig controls the issue detail pane.
-type DetailConfig struct {
-	// SidebarFields lists Jira field display names (jira_name in field_map)
-	// to include in the right sidebar, in addition to the defaults.
-	// Example: ["Contributors", "Product Manager"]
-	SidebarFields []string `yaml:"sidebar_fields"`
 }
 
 // SyncSource defines a named set of issues to sync.
@@ -166,18 +142,9 @@ type ViewConfig struct {
 	Query         string      `yaml:"query"`
 	Columns       []string    `yaml:"columns"`
 	GroupBy       string      `yaml:"group_by"`
-	ColorRules    []ColorRule `yaml:"color_rules"`
 	StatusSummary bool        `yaml:"status_summary"`
 	SortBy        string      `yaml:"sort_by"`
 	SortDesc      bool        `yaml:"sort_desc"`
-}
-
-// ColorRule defines a conditional row color in TUI views.
-type ColorRule struct {
-	Field     string `yaml:"field"`
-	Condition string `yaml:"condition"` // older_than, equals, not_equals, contains, in
-	Value     string `yaml:"value"`
-	Color     string `yaml:"color"` // lipgloss color string
 }
 
 // MCPConfig holds MCP server settings.
