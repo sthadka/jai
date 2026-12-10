@@ -79,10 +79,12 @@ type IssueFields struct {
 		Name string `json:"name"`
 	} `json:"priority"`
 	Assignee *struct {
+		AccountID    string `json:"accountId"`
 		DisplayName  string `json:"displayName"`
 		EmailAddress string `json:"emailAddress"`
 	} `json:"assignee"`
 	Reporter *struct {
+		AccountID    string `json:"accountId"`
 		DisplayName  string `json:"displayName"`
 		EmailAddress string `json:"emailAddress"`
 	} `json:"reporter"`
@@ -164,7 +166,7 @@ type LinkedIssueRef struct {
 
 // IssueAttachment is an attachment entry inside IssueFields.
 type IssueAttachment struct {
-	ID       int    `json:"id"`
+	ID       FlexID `json:"id"`
 	Filename string `json:"filename"`
 	Size     int    `json:"size"`
 	MimeType string `json:"mimeType"`
@@ -179,6 +181,7 @@ type IssueAttachment struct {
 type Comment struct {
 	ID     string `json:"id"`
 	Author *struct {
+		AccountID    string `json:"accountId"`
 		DisplayName  string `json:"displayName"`
 		EmailAddress string `json:"emailAddress"`
 	} `json:"author"`
@@ -426,48 +429,66 @@ func ADFToMarkdown(raw json.RawMessage) string {
 	if err := json.Unmarshal(raw, &node); err != nil {
 		return ""
 	}
-	return strings.TrimSpace(node.markdown(0))
+	var sb strings.Builder
+	sb.Grow(len(raw) / 2)
+	node.writeMarkdown(&sb, 0, 0)
+	return strings.TrimSpace(sb.String())
 }
 
-func (n *adfNode) markdown(depth int) string {
-	if depth > maxADFDepth {
-		return ""
+func (n *adfNode) writeMarkdown(sb *strings.Builder, listDepth, recDepth int) {
+	if recDepth > maxADFDepth {
+		return
 	}
 	switch n.Type {
 	case "text":
-		return adfApplyMarks(n.Text, n.Marks)
+		sb.WriteString(adfApplyMarks(n.Text, n.Marks))
+		return
 	case "hardBreak":
-		return "\n"
+		sb.WriteByte('\n')
+		return
 	case "rule":
-		return "---\n\n"
+		sb.WriteString("---\n\n")
+		return
 	case "mention":
-		return "@" + n.collectText()
+		sb.WriteByte('@')
+		n.writeCollectText(sb, recDepth+1)
+		return
 	case "emoji":
 		if raw, ok := n.Attrs["text"]; ok {
 			var t string
 			json.Unmarshal(raw, &t) //nolint
-			return t
+			sb.WriteString(t)
 		}
-		return ""
+		return
 	case "inlineCard", "embedCard", "blockCard":
 		if raw, ok := n.Attrs["url"]; ok {
 			var u string
 			json.Unmarshal(raw, &u) //nolint
-			return u
+			sb.WriteString(u)
 		}
-		return ""
+		return
 	case "doc":
-		var sb strings.Builder
 		for i := range n.Content {
-			sb.WriteString(n.Content[i].markdown(depth))
+			n.Content[i].writeMarkdown(sb, listDepth, recDepth+1)
 		}
-		return sb.String()
+		return
 	case "paragraph":
-		var sb strings.Builder
+		start := sb.Len()
 		for i := range n.Content {
-			sb.WriteString(n.Content[i].markdown(depth))
+			n.Content[i].writeMarkdown(sb, listDepth, recDepth+1)
 		}
-		return strings.TrimRight(sb.String(), "\n") + "\n\n"
+		if sb.Len() > start {
+			trimmed := strings.TrimRight(sb.String()[start:], "\n")
+			// Re-append only if trailing newlines were present; common case has none.
+			if len(trimmed) < sb.Len()-start {
+				prefix := sb.String()[:start]
+				sb.Reset()
+				sb.WriteString(prefix)
+				sb.WriteString(trimmed)
+			}
+		}
+		sb.WriteString("\n\n")
+		return
 	case "heading":
 		level := 1
 		if raw, ok := n.Attrs["level"]; ok {
@@ -475,91 +496,121 @@ func (n *adfNode) markdown(depth int) string {
 			json.Unmarshal(raw, &l) //nolint
 			level = l
 		}
-		return strings.Repeat("#", level) + " " + n.collectText() + "\n\n"
+		for range level {
+			sb.WriteByte('#')
+		}
+		sb.WriteByte(' ')
+		n.writeCollectText(sb, recDepth+1)
+		sb.WriteString("\n\n")
+		return
 	case "bulletList":
-		var sb strings.Builder
 		for i := range n.Content {
-			sb.WriteString(n.Content[i].markdownListItem(depth, "- "))
+			n.Content[i].writeMarkdownListItem(sb, listDepth, recDepth+1, "- ")
 		}
-		if depth == 0 {
-			sb.WriteString("\n")
+		if listDepth == 0 {
+			sb.WriteByte('\n')
 		}
-		return sb.String()
+		return
 	case "orderedList":
-		var sb strings.Builder
 		for i := range n.Content {
-			sb.WriteString(n.Content[i].markdownListItem(depth, fmt.Sprintf("%d. ", i+1)))
+			n.Content[i].writeMarkdownListItem(sb, listDepth, recDepth+1, fmt.Sprintf("%d. ", i+1))
 		}
-		if depth == 0 {
-			sb.WriteString("\n")
+		if listDepth == 0 {
+			sb.WriteByte('\n')
 		}
-		return sb.String()
+		return
 	case "codeBlock":
 		lang := ""
 		if raw, ok := n.Attrs["language"]; ok {
 			json.Unmarshal(raw, &lang) //nolint
 		}
-		return "```" + lang + "\n" + n.collectText() + "\n```\n\n"
+		sb.WriteString("```")
+		sb.WriteString(lang)
+		sb.WriteByte('\n')
+		n.writeCollectText(sb, recDepth+1)
+		sb.WriteString("\n```\n\n")
+		return
 	case "blockquote":
-		var sb strings.Builder
+		var inner strings.Builder
 		for i := range n.Content {
-			inner := n.Content[i].markdown(depth)
-			for _, line := range strings.Split(strings.TrimRight(inner, "\n"), "\n") {
-				sb.WriteString("> " + line + "\n")
+			inner.Reset()
+			n.Content[i].writeMarkdown(&inner, listDepth, recDepth+1)
+			if inner.Len() == 0 {
+				continue
+			}
+			for _, line := range strings.Split(strings.TrimRight(inner.String(), "\n"), "\n") {
+				sb.WriteString("> ")
+				sb.WriteString(line)
+				sb.WriteByte('\n')
 			}
 		}
-		sb.WriteString("\n")
-		return sb.String()
+		if sb.Len() > 0 {
+			sb.WriteByte('\n')
+		}
+		return
 	case "table":
-		return n.markdownTable() + "\n"
+		sb.WriteString(n.markdownTable())
+		sb.WriteByte('\n')
+		return
 	case "mediaSingle", "media":
-		return "[attachment]\n\n"
+		sb.WriteString("[attachment]\n\n")
+		return
 	}
-	var sb strings.Builder
 	for i := range n.Content {
-		sb.WriteString(n.Content[i].markdown(depth))
+		n.Content[i].writeMarkdown(sb, listDepth, recDepth+1)
 	}
-	return sb.String()
 }
 
-func (n *adfNode) markdownListItem(depth int, prefix string) string {
-	indent := strings.Repeat("  ", depth)
-	var sb strings.Builder
+func (n *adfNode) writeMarkdownListItem(sb *strings.Builder, listDepth, recDepth int, prefix string) {
+	if recDepth > maxADFDepth {
+		return
+	}
+	indent := strings.Repeat("  ", listDepth)
 	first := true
+	var isb strings.Builder
 	for i := range n.Content {
 		child := &n.Content[i]
 		if child.Type == "bulletList" || child.Type == "orderedList" {
-			sb.WriteString(child.markdown(depth + 1))
+			child.writeMarkdown(sb, listDepth+1, recDepth+1)
 			continue
 		}
-		var text string
+		isb.Reset()
 		if child.Type == "paragraph" {
-			var isb strings.Builder
 			for j := range child.Content {
-				isb.WriteString(child.Content[j].markdown(depth))
+				child.Content[j].writeMarkdown(&isb, listDepth, recDepth+2)
 			}
-			text = strings.TrimRight(isb.String(), "\n")
 		} else {
-			text = strings.TrimRight(child.markdown(depth), "\n")
+			child.writeMarkdown(&isb, listDepth, recDepth+1)
 		}
+		text := strings.TrimRight(isb.String(), "\n")
+		sb.WriteString(indent)
 		if first {
-			sb.WriteString(indent + prefix + text + "\n")
+			sb.WriteString(prefix)
 			first = false
 		} else {
-			sb.WriteString(indent + strings.Repeat(" ", len(prefix)) + text + "\n")
+			sb.WriteString(strings.Repeat(" ", len(prefix)))
 		}
+		sb.WriteString(text)
+		sb.WriteByte('\n')
 	}
-	return sb.String()
+}
+
+func (n *adfNode) writeCollectText(sb *strings.Builder, recDepth int) {
+	if recDepth > maxADFDepth {
+		return
+	}
+	if n.Type == "text" {
+		sb.WriteString(n.Text)
+		return
+	}
+	for i := range n.Content {
+		n.Content[i].writeCollectText(sb, recDepth+1)
+	}
 }
 
 func (n *adfNode) collectText() string {
-	if n.Type == "text" {
-		return n.Text
-	}
 	var sb strings.Builder
-	for i := range n.Content {
-		sb.WriteString(n.Content[i].collectText())
-	}
+	n.writeCollectText(&sb, 0)
 	return sb.String()
 }
 

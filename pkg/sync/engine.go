@@ -2,7 +2,6 @@ package sync
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"regexp"
 	"strings"
@@ -609,10 +608,10 @@ func (e *Engine) syncSource(ctx context.Context, src config.SyncSource, full, re
 	}
 
 	fields := e.expandFields(fieldMap)
+	compiledFM := CompileFieldMap(fieldMap)
 	var newCount, updatedCount, total int
 	var lastUpdated string   // max updated timestamp seen this run (for cursor)
 	var touchedKeys []string // issue keys upserted this run, for incremental metric refresh
-
 	// Emit an initial event so the display knows we're resuming and carries the JQL.
 	ch <- Progress{Project: src.Name, ResumedFrom: resumedFrom, JQL: jql}
 
@@ -646,14 +645,15 @@ func (e *Engine) syncSource(ctx context.Context, src config.SyncSource, full, re
 		}
 		storedByKey, _ := e.db.GetIssuesUpdatedByKey(pageKeys)
 
-		compiledFM := CompileFieldMap(fieldMap)
 		bundles := make([]*db.IssueBundle, 0, len(page))
+		var pageUsers []db.User
 		for _, apiIssue := range page {
 			total++
-			b, err := DenormalizeBundle(apiIssue, compiledFM)
+			b, users, err := DenormalizeBundle(apiIssue, compiledFM)
 			if err != nil {
 				continue
 			}
+			pageUsers = append(pageUsers, users...)
 			issue := b.Issue
 
 			// Track max updated for resume cursor regardless of skip.
@@ -695,25 +695,8 @@ func (e *Engine) syncSource(ctx context.Context, src config.SyncSource, full, re
 					touchedKeys = append(touchedKeys, b.Issue.Key)
 				}
 			}
-			if us, ok := e.db.(db.UserBatchStore); ok {
-				var pageUsers []db.User
-				for _, apiIssue := range page {
-					var f struct {
-						Assignee *jira.User `json:"assignee"`
-						Reporter *jira.User `json:"reporter"`
-						Creator  *jira.User `json:"creator"`
-					}
-					if json.Unmarshal(apiIssue.Fields, &f) == nil {
-						for _, u := range []*jira.User{f.Assignee, f.Reporter, f.Creator} {
-							if u != nil && u.AccountID != "" && u.DisplayName != "" {
-								pageUsers = append(pageUsers, db.User{AccountID: u.AccountID, DisplayName: u.DisplayName, Email: u.EmailAddress})
-							}
-						}
-					}
-				}
-				if len(pageUsers) > 0 {
-					_ = us.UpsertUsersBatch(ctx, pageUsers)
-				}
+			if us, ok := e.db.(db.UserBatchStore); ok && len(pageUsers) > 0 {
+				_ = us.UpsertUsersBatch(ctx, pageUsers)
 			}
 		}
 		// Save cursor after each completed page so a restart can skip ahead.

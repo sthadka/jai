@@ -4,6 +4,8 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -88,15 +90,18 @@ func CompileFieldMap(fieldMap map[string]*db.FieldMapping) *CompiledFieldMap {
 			}
 		}
 	}
+	sort.Strings(c.StartDateIDs)
+	sort.Strings(c.SecondaryDates)
+	sort.Strings(c.SprintFieldIDs)
 	return c
 }
 
 // DenormalizeBundle extracts Issue, Extra, Links, Comments, and Attachments from
 // an already-decoded *jira.Issue in a single pass over apiIssue.Fields, avoiding
 // redundant json.Marshal and repeated full-issue json.Unmarshal calls.
-func DenormalizeBundle(apiIssue *jira.Issue, compiled *CompiledFieldMap) (*db.IssueBundle, error) {
+func DenormalizeBundle(apiIssue *jira.Issue, compiled *CompiledFieldMap) (*db.IssueBundle, []db.User, error) {
 	if apiIssue == nil {
-		return nil, fmt.Errorf("nil api issue")
+		return nil, nil, fmt.Errorf("nil api issue")
 	}
 	if compiled == nil {
 		compiled = CompileFieldMap(nil)
@@ -104,7 +109,7 @@ func DenormalizeBundle(apiIssue *jira.Issue, compiled *CompiledFieldMap) (*db.Is
 
 	var fields jira.IssueFields
 	if err := json.Unmarshal(apiIssue.Fields, &fields); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	// Assemble RawJSON directly from apiIssue fields without re-marshaling Fields.
@@ -270,7 +275,7 @@ func DenormalizeBundle(apiIssue *jira.Issue, compiled *CompiledFieldMap) (*db.Is
 	if len(custom) > 0 {
 		b, err := json.Marshal(custom)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		extra["custom_fields"] = string(b)
 	} else {
@@ -305,8 +310,9 @@ func DenormalizeBundle(apiIssue *jira.Issue, compiled *CompiledFieldMap) (*db.Is
 	if rawAtt, ok := rawFields["attachment"]; ok && len(rawAtt) > 0 && string(rawAtt) != "null" {
 		atts := make([]*db.Attachment, 0, len(fields.Attachment))
 		for _, a := range fields.Attachment {
+			attID, _ := strconv.Atoi(string(a.ID))
 			atts = append(atts, &db.Attachment{
-				ID:       a.ID,
+				ID:       attID,
 				IssueKey: apiIssue.Key,
 				Filename: a.Filename,
 				Size:     a.Size,
@@ -319,7 +325,30 @@ func DenormalizeBundle(apiIssue *jira.Issue, compiled *CompiledFieldMap) (*db.Is
 		bundle.Attachments = atts
 		bundle.UpdateAttachments = true
 	}
-	return bundle, nil
+
+	var users []db.User
+	addUser := func(accountID, displayName, email string) {
+		if accountID != "" && displayName != "" {
+			users = append(users, db.User{AccountID: accountID, DisplayName: displayName, Email: email})
+		}
+	}
+	if fields.Assignee != nil {
+		addUser(fields.Assignee.AccountID, fields.Assignee.DisplayName, fields.Assignee.EmailAddress)
+	}
+	if fields.Reporter != nil {
+		addUser(fields.Reporter.AccountID, fields.Reporter.DisplayName, fields.Reporter.EmailAddress)
+	}
+	if fields.Creator != nil {
+		addUser(fields.Creator.AccountID, fields.Creator.DisplayName, fields.Creator.EmailAddress)
+	}
+	if fields.Comment != nil {
+		for _, c := range fields.Comment.Comments {
+			if c.Author != nil {
+				addUser(c.Author.AccountID, c.Author.DisplayName, c.Author.EmailAddress)
+			}
+		}
+	}
+	return bundle, users, nil
 }
 
 func extractLinksFromFields(issueKey string, fields *jira.IssueFields) []db.IssueLink {

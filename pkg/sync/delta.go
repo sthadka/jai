@@ -464,6 +464,7 @@ func (e *Engine) DeltaSync(ctx context.Context, opts DeltaOptions) (*DeltaResult
 		returnedIDs := make(map[string]struct{}, len(bulkResp.Issues))
 		returnedKeys := make(map[string]struct{}, len(bulkResp.Issues))
 		bundles := make([]*db.IssueBundle, 0, len(bulkResp.Issues))
+		var batchUsers []db.User
 		for _, apiIssue := range bulkResp.Issues {
 			if apiIssue.ID != "" {
 				returnedIDs[string(apiIssue.ID)] = struct{}{}
@@ -471,14 +472,18 @@ func (e *Engine) DeltaSync(ctx context.Context, opts DeltaOptions) (*DeltaResult
 			if apiIssue.Key != "" {
 				returnedKeys[apiIssue.Key] = struct{}{}
 			}
-			b, err := DenormalizeBundle(apiIssue, compiledFM)
+			b, users, err := DenormalizeBundle(apiIssue, compiledFM)
 			if err != nil {
 				continue
 			}
+			batchUsers = append(batchUsers, users...)
 			if b.Issue.Updated > maxUpdated {
 				maxUpdated = b.Issue.Updated
 			}
 			bundles = append(bundles, b)
+		}
+		if us, ok := e.db.(db.UserBatchStore); ok && len(batchUsers) > 0 {
+			_ = us.UpsertUsersBatch(ctx, batchUsers)
 		}
 		if len(bundles) > 0 {
 			if err := e.db.UpsertIssueBundleTx(bundles); err != nil {
