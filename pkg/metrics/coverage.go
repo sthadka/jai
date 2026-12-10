@@ -418,12 +418,45 @@ func sourcesAllJQL(sources []config.SyncSource) bool {
 }
 
 func parseDBTime(s string) time.Time {
+	// Fast path for canonical 20-byte RFC3339 UTC timestamps ("2006-01-02T15:04:05Z").
+	if len(s) == 20 && s[4] == '-' && s[7] == '-' && s[10] == 'T' && s[13] == ':' && s[16] == ':' && s[19] == 'Z' {
+		if y, ok := parseDigits4(s[0:4]); ok {
+			if mo, ok := parseDigits2(s[5:7]); ok && mo >= 1 && mo <= 12 {
+				if d, ok := parseDigits2(s[8:10]); ok && d >= 1 && d <= 31 {
+					if h, ok := parseDigits2(s[11:13]); ok && h <= 23 {
+						if mi, ok := parseDigits2(s[14:16]); ok && mi <= 59 {
+							if sec, ok := parseDigits2(s[17:19]); ok && sec <= 59 {
+								return time.Date(y, time.Month(mo), d, h, mi, sec, 0, time.UTC)
+							}
+						}
+					}
+				}
+			}
+		}
+	}
 	for _, layout := range []string{time.RFC3339, "2006-01-02 15:04:05", "2006-01-02T15:04:05"} {
 		if t, err := time.Parse(layout, s); err == nil {
 			return t.UTC()
 		}
 	}
 	return time.Time{}
+}
+
+func parseDigits2(s string) (int, bool) {
+	d0, d1 := s[0]-'0', s[1]-'0'
+	if d0 > 9 || d1 > 9 {
+		return 0, false
+	}
+	return int(d0)*10 + int(d1), true
+}
+
+func parseDigits4(s string) (int, bool) {
+	hi, ok1 := parseDigits2(s[0:2])
+	lo, ok2 := parseDigits2(s[2:4])
+	if !ok1 || !ok2 {
+		return 0, false
+	}
+	return hi*100 + lo, true
 }
 
 func round1(f float64) float64 { return math.Round(f*10) / 10 }

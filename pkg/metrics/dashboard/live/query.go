@@ -318,23 +318,23 @@ func (w *Whitelist) parts(raw QueryParams) (queryParts, error) {
 	// The fact timestamp columns scan as VARCHAR under sqlite_all_varchar, so the
 	// window bound is TRY_CAST to TIMESTAMP before the DATE comparison (a bare
 	// VARCHAR >= DATE would be a binder error).
-	dateCol := "TRY_CAST(f.resolved AS TIMESTAMP)"
+	dateCol := "f.resolved"
 	if p.Cohort == "open" || p.Cohort == "all" {
-		dateCol = "TRY_CAST(f.created AS TIMESTAMP)"
+		dateCol = "f.created"
 	}
 	if p.From != "" {
 		d, err := parseDate(p.From)
 		if err != nil {
 			return queryParts{}, fmt.Errorf("invalid from date %q", p.From)
 		}
-		where = append(where, dateCol+" >= DATE '"+d+"'")
+		where = append(where, dateCol+" >= '"+d+"T00:00:00Z'")
 	}
 	if p.To != "" {
 		d, err := parseDate(p.To)
 		if err != nil {
 			return queryParts{}, fmt.Errorf("invalid to date %q", p.To)
 		}
-		where = append(where, dateCol+" < DATE '"+d+"'")
+		where = append(where, dateCol+" < '"+d+"T00:00:00Z'")
 	}
 
 	if m.filter != "" {

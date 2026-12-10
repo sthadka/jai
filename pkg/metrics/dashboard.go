@@ -262,6 +262,66 @@ func monthlyPercentileSection(svc *Service, base Query, trend *TimeRange, id, ti
 		s.Reason = "empty trend window"
 		return s
 	}
+	// Single-pass load of FlowRows for cycle_time / lead_time avoids running
+	// svc.Compute (and scanning fact_issue_flow) once per month bucket.
+	if (metric == MetricCycleTime || metric == MetricLeadTime) && svc != nil && svc.store != nil {
+		rows, err := svc.store.FlowRows(base.Projects)
+		if err == nil {
+			buckets := make([][]float64, len(periods))
+			for i := range rows {
+				r := &rows[i]
+				if r.Resolved == nil {
+					continue
+				}
+				if svc.pol != nil && svc.pol.DoneResolutionsConfigured() && !svc.pol.IsDoneResolution(r.Resolution) {
+					continue
+				}
+				var sec *int64
+				if metric == MetricCycleTime {
+					sec = r.CycleSeconds
+				} else {
+					sec = r.LeadSeconds
+				}
+				if sec == nil {
+					continue
+				}
+				res := *r.Resolved
+				for bi, mb := range periods {
+					if !res.Before(mb.from) && res.Before(mb.to) {
+						buckets[bi] = append(buckets[bi], float64(*sec)/86400.0)
+						break
+					}
+				}
+			}
+			var labels []string
+			var p50, p85, p95 []interface{}
+			total := 0
+			for bi, mb := range periods {
+				labels = append(labels, mb.label)
+				vals := buckets[bi]
+				if len(vals) == 0 {
+					p50 = append(p50, nil)
+					p85 = append(p85, nil)
+					p95 = append(p95, nil)
+					continue
+				}
+				dist := distribution(vals)
+				total += dist.Count
+				p50 = append(p50, round2(dist.P50))
+				p85 = append(p85, round2(dist.P85))
+				p95 = append(p95, round2(dist.P95))
+			}
+			if total == 0 {
+				s.Available = false
+				s.Reason = "no eligible samples in the trend window"
+				return s
+			}
+			s.Data = map[string]interface{}{
+				"unit": "days", "labels": labels, "p50": p50, "p85": p85, "p95": p95,
+			}
+			return s
+		}
+	}
 	var labels []string
 	var p50, p85, p95 []interface{}
 	unit := "days"

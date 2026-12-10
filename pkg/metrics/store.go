@@ -104,17 +104,40 @@ func (s *Store) LockPath() string { return LockPath(s.dbPath) }
 // ActiveGeneration returns the currently active generation's metadata, or (nil, nil)
 // when no generation has been activated yet.
 func (s *Store) ActiveGeneration() (*GenerationMeta, error) {
-	var genID sql.NullInt64
-	if err := s.db.ReadDB().QueryRow(`SELECT generation FROM metrics_active_generation WHERE id = 1`).Scan(&genID); err != nil {
+	var (
+		gen         int64
+		fingerprint string
+		scope       sql.NullString
+		builtAt     string
+		watermark   sql.NullString
+		issueCount  int
+	)
+	err := s.db.ReadDB().QueryRow(
+		`SELECT m.generation, m.fingerprint, m.scope, m.built_at, m.source_watermark, m.issue_count
+		   FROM metrics_active_generation a
+		   JOIN metrics_generation m ON m.generation = a.generation
+		  WHERE a.id = 1`,
+	).Scan(&gen, &fingerprint, &scope, &builtAt, &watermark, &issueCount)
+	if err != nil {
 		if err == sql.ErrNoRows {
 			return nil, nil
 		}
 		return nil, err
 	}
-	if !genID.Valid {
-		return nil, nil
+	meta := &GenerationMeta{
+		Generation:  gen,
+		Fingerprint: fingerprint,
+		BuiltAt:     parseDBTime(builtAt),
+		IssueCount:  issueCount,
 	}
-	return s.generation(genID.Int64)
+	if scope.Valid && strings.TrimSpace(scope.String) != "" {
+		meta.Scope = strings.Split(scope.String, ",")
+	}
+	if watermark.Valid && strings.TrimSpace(watermark.String) != "" {
+		t := parseDBTime(watermark.String)
+		meta.SourceWatermark = &t
+	}
+	return meta, nil
 }
 
 func (s *Store) generation(gen int64) (*GenerationMeta, error) {
