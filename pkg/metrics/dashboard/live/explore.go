@@ -211,7 +211,9 @@ func inferColumns(names []string, rows []map[string]any) []exploreColumn {
 // when every sampled value parses as a date/timestamp, else "string". A column
 // with no non-null samples (all null / empty) is "string".
 func inferType(name string, rows []map[string]any) string {
+	const maxInferSamples = 200
 	sawSample := false
+	samples := 0
 	allNumber := true
 	allDate := true
 	for _, row := range rows {
@@ -220,6 +222,7 @@ func inferType(name string, rows []map[string]any) string {
 			continue
 		}
 		sawSample = true
+		samples++
 		if !isNumber(s) {
 			allNumber = false
 		}
@@ -228,6 +231,9 @@ func inferType(name string, rows []map[string]any) string {
 		}
 		if !allNumber && !allDate {
 			return "string"
+		}
+		if samples >= maxInferSamples {
+			break
 		}
 	}
 	if !sawSample {

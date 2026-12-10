@@ -268,12 +268,6 @@ func (b *Builder) buildLocked(asOf time.Time, projects []string) (*BuildResult, 
 		b.afterRead()
 	}
 
-	// Perform all replay computation in Go before opening any write transaction.
-	staged, err := b.replaySources(sources, asOf)
-	if err != nil {
-		return nil, err
-	}
-
 	builtAt := b.clk.Now().UTC()
 
 	// Step 1: register the staged generation row (invisible until activated).
@@ -300,20 +294,25 @@ func (b *Builder) buildLocked(asOf time.Time, projects []string) (*BuildResult, 
 	}
 
 	cleanupStaged := func() {
-		if ctxTx, cerr := b.store.db.Begin(); cerr == nil {
-			_, _ = ctxTx.Exec(`DELETE FROM fact_field_interval WHERE generation = ?`, gen)
-			_, _ = ctxTx.Exec(`DELETE FROM fact_issue_flow WHERE generation = ?`, gen)
-			_, _ = ctxTx.Exec(`DELETE FROM fact_issue_membership WHERE generation = ?`, gen)
-			_, _ = ctxTx.Exec(`DELETE FROM metrics_generation WHERE generation = ?`, gen)
-			_ = ctxTx.Commit()
-		}
+		_ = b.deleteGenerationChunked(gen)
 	}
 
-	// Step 2: insert staged facts in short chunked transactions so writers never
-	// hold an exclusive WAL write lock across tens of thousands of rows.
-	if err := b.writeStagedChunked(gen, staged); err != nil {
-		cleanupStaged()
-		return nil, err
+	// Step 2: replay and write staged facts in bounded 5,000-issue batches so
+	// peak RAM stays bounded and staged rows remain invisible until activation.
+	const buildBatchSize = 5000
+	intervalCount := 0
+	for i := 0; i < len(sources); i += buildBatchSize {
+		end := min(i+buildBatchSize, len(sources))
+		staged, err := b.replaySources(sources[i:end], asOf)
+		if err != nil {
+			cleanupStaged()
+			return nil, err
+		}
+		if err := b.writeStagedChunked(gen, staged); err != nil {
+			cleanupStaged()
+			return nil, err
+		}
+		intervalCount += len(staged.intervals)
 	}
 
 	// Step 3: atomic publication via active-generation pointer swap.
@@ -332,7 +331,7 @@ func (b *Builder) buildLocked(asOf time.Time, projects []string) (*BuildResult, 
 		return nil, fmt.Errorf("commit generation activation: %w", err)
 	}
 
-	// Step 4: deterministically prune all obsolete and orphaned generations.
+	// Step 4: deterministically prune all obsolete and orphaned generations in 5,000-row chunks.
 	if err := b.pruneObsoleteGenerations(gen); err != nil {
 		return nil, fmt.Errorf("prune obsolete generations: %w", err)
 	}
@@ -340,11 +339,52 @@ func (b *Builder) buildLocked(asOf time.Time, projects []string) (*BuildResult, 
 	return &BuildResult{
 		Generation:      gen,
 		IssueCount:      len(sources),
-		IntervalCount:   len(staged.intervals),
+		IntervalCount:   intervalCount,
 		Fingerprint:     b.pol.Fingerprint(),
 		BuiltAt:         builtAt,
 		SourceWatermark: watermark,
 	}, nil
+}
+
+// deleteGenerationChunked removes all rows belonging to gen in 5,000-row
+// transactions so SQLite never holds a long exclusive write lock during cleanup.
+func (b *Builder) deleteGenerationChunked(gen int64) error {
+	const deleteChunk = 5000
+	tables := []string{
+		"fact_field_interval",
+		"fact_issue_flow",
+		"fact_issue_membership",
+	}
+	for _, tbl := range tables {
+		q := fmt.Sprintf("DELETE FROM %s WHERE rowid IN (SELECT rowid FROM %s WHERE generation = ? LIMIT %d)", tbl, tbl, deleteChunk)
+		for {
+			tx, err := b.store.db.Begin()
+			if err != nil {
+				return err
+			}
+			res, err := tx.Exec(q, gen)
+			if err != nil {
+				_ = tx.Rollback()
+				return err
+			}
+			if err := tx.Commit(); err != nil {
+				return err
+			}
+			n, _ := res.RowsAffected()
+			if n < deleteChunk {
+				break
+			}
+		}
+	}
+	tx, err := b.store.db.Begin()
+	if err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM metrics_generation WHERE generation = ?`, gen); err != nil {
+		_ = tx.Rollback()
+		return err
+	}
+	return tx.Commit()
 }
 
 // pruneObsoleteGenerations removes all inactive generations (including any
@@ -387,22 +427,7 @@ func (b *Builder) pruneObsoleteGenerations(activeGen int64) error {
 	sort.Slice(gens, func(i, j int) bool { return gens[i] < gens[j] })
 
 	for _, g := range gens {
-		cleanTx, err := b.store.db.Begin()
-		if err != nil {
-			return err
-		}
-		for _, del := range []string{
-			`DELETE FROM fact_field_interval WHERE generation = ?`,
-			`DELETE FROM fact_issue_flow WHERE generation = ?`,
-			`DELETE FROM fact_issue_membership WHERE generation = ?`,
-			`DELETE FROM metrics_generation WHERE generation = ?`,
-		} {
-			if _, err := cleanTx.Exec(del, g); err != nil {
-				_ = cleanTx.Rollback()
-				return err
-			}
-		}
-		if err := cleanTx.Commit(); err != nil {
+		if err := b.deleteGenerationChunked(g); err != nil {
 			return err
 		}
 	}
@@ -1047,7 +1072,6 @@ func (b *Builder) loadAllEvents(projects, keys, fields []string, index map[strin
 			}
 			cq += " AND issue_key IN (SELECT key FROM issues WHERE project IN (" + strings.Join(ph, ", ") + "))"
 		}
-		cq += " ORDER BY issue_key, changed_at"
 
 		crows, err := b.store.db.ReadDB().Query(cq, cargs...)
 		if err != nil {

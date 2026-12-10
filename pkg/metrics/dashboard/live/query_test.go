@@ -193,17 +193,17 @@ func TestBuildDateWindowCohortBasis(t *testing.T) {
 	if err != nil {
 		t.Fatalf("delivered build: %v", err)
 	}
-	if !strings.Contains(delivered, "TRY_CAST(f.resolved AS TIMESTAMP) >= DATE '2025-01-01'") || !strings.Contains(delivered, "TRY_CAST(f.resolved AS TIMESTAMP) < DATE '2025-04-01'") {
+	if !strings.Contains(delivered, "f.resolved >= '2025-01-01T00:00:00Z'") || !strings.Contains(delivered, "f.resolved < '2025-04-01T00:00:00Z'") {
 		t.Fatalf("delivered cohort should window on f.resolved:\n%s", delivered)
 	}
 	open, err := w.Build(QueryParams{Measure: "aged_open", Cohort: "open", From: "2025-01-01", To: "2025-04-01"})
 	if err != nil {
 		t.Fatalf("open build: %v", err)
 	}
-	if !strings.Contains(open, "TRY_CAST(f.created AS TIMESTAMP) >= DATE '2025-01-01'") || !strings.Contains(open, "TRY_CAST(f.created AS TIMESTAMP) < DATE '2025-04-01'") {
+	if !strings.Contains(open, "f.created >= '2025-01-01T00:00:00Z'") || !strings.Contains(open, "f.created < '2025-04-01T00:00:00Z'") {
 		t.Fatalf("open cohort should window on f.created:\n%s", open)
 	}
-	if strings.Contains(open, "f.resolved >= DATE") {
+	if strings.Contains(open, "f.resolved >=") {
 		t.Fatalf("open cohort must not window on f.resolved:\n%s", open)
 	}
 }
