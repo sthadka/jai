@@ -756,6 +756,38 @@ var migrations = []migration{
 			return err
 		},
 	},
+	{
+		version:     28,
+		description: "drop 5 redundant indexes, add LOWER(priority)/resolved/priorities(name,rank) indexes and users lookup table",
+		up: func(tx *sql.Tx) error {
+			stmts := []string{
+				// Drop 5 strictly redundant indexes (leftmost prefixes of composite/PK indexes).
+				`DROP INDEX IF EXISTS idx_issues_project`,
+				`DROP INDEX IF EXISTS idx_comments_issue`,
+				`DROP INDEX IF EXISTS idx_changelog_issue`,
+				`DROP INDEX IF EXISTS idx_ffi_gen_issue`,
+				`DROP INDEX IF EXISTS idx_fim_gen_issue`,
+				// Targeted indexes for JQL hot paths and ORDER BY priority.
+				`CREATE INDEX IF NOT EXISTS idx_issues_priority_lower ON issues(LOWER(priority), updated DESC)`,
+				`CREATE INDEX IF NOT EXISTS idx_issues_resolved ON issues(resolved) WHERE resolved IS NOT NULL AND resolved <> ''`,
+				`CREATE INDEX IF NOT EXISTS idx_priorities_name ON priorities(name, rank)`,
+				// Indexed users lookup table replacing issue_blobs.raw_json LIKE scans.
+				`CREATE TABLE IF NOT EXISTS users (
+					account_id   TEXT PRIMARY KEY,
+					display_name TEXT NOT NULL,
+					email        TEXT,
+					updated_at   DATETIME NOT NULL
+				)`,
+				`CREATE INDEX IF NOT EXISTS idx_users_display_name ON users(LOWER(display_name))`,
+			}
+			for _, s := range stmts {
+				if _, err := tx.Exec(s); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
+	},
 }
 
 // issuesKeyRenameTrigger cascades a key change (issue moved project, or project

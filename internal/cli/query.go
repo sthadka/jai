@@ -333,6 +333,29 @@ func (app *CLI) jqlIDResolver(fm jql.FieldMap) jql.IDResolver {
 			return "", false, nil
 		}
 		col := def.Column
+		// Fast path 1: indexed users table (O(1) PK lookup).
+		var userName string
+		if err := app.engine.Store.ReadDB().QueryRow(`SELECT display_name FROM users WHERE account_id = ?`, id).Scan(&userName); err == nil && userName != "" {
+			return userName, true, nil
+		}
+		// Fast path 2: indexed changelog lookup by (field, to_value).
+		if rows, err := app.engine.Store.ReadDB().Query(
+			`SELECT DISTINCT to_string FROM changelog WHERE field = ? AND to_value = ? AND to_string IS NOT NULL AND to_string <> '' LIMIT 2`,
+			col, id,
+		); err == nil {
+			var clNames []string
+			for rows.Next() {
+				var n string
+				if rows.Scan(&n) == nil && n != "" {
+					clNames = append(clNames, n)
+				}
+			}
+			rows.Close()
+			if len(clNames) == 1 {
+				return clNames[0], true, nil
+			}
+		}
+		// Last-resort fallback: scan issue_blobs.raw_json.
 		q := "SELECT DISTINCT i." + col + " FROM issues i JOIN issue_blobs b ON b.issue_key = i.key WHERE b.raw_json LIKE '%'||?||'%' AND i." +
 			col + " IS NOT NULL AND i." + col + " <> '' LIMIT 2"
 		rows, err := app.engine.Store.ReadDB().Query(q, id)

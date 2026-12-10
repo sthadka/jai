@@ -273,7 +273,12 @@ var entityIDRe = regexp.MustCompile(
 // resolution, the function registry and entity-id resolution. It emits no SQL.
 // Any unsupported construct is rejected with a precise, specific [*ResolveError].
 func Resolve(q *Query, opts ResolveOptions) (*ResolvedQuery, error) {
-	r := &resolver{opts: opts, fields: normalizeFields(opts.Fields), groups: map[*Clause][]*Clause{}}
+	r := &resolver{
+		opts:    opts,
+		fields:  normalizeFields(opts.Fields),
+		groups:  map[*Clause][]*Clause{},
+		idCache: map[idCacheKey]idCacheResult{},
+	}
 
 	var where ResolvedExpr
 	if q.Where != nil {
@@ -294,12 +299,21 @@ func Resolve(q *Query, opts ResolveOptions) (*ResolvedQuery, error) {
 }
 
 // resolver holds per-resolution state.
+type idCacheKey struct {
+	field string
+	id    string
+}
+
+type idCacheResult struct {
+	name string
+	ok   bool
+}
+
 type resolver struct {
-	opts   ResolveOptions
-	fields FieldMap
-	// groups maps each clause to the set of clauses in its AND-group (used for
-	// the standardIssueTypes() redundancy rule).
-	groups map[*Clause][]*Clause
+	opts    ResolveOptions
+	fields  FieldMap
+	groups  map[*Clause][]*Clause
+	idCache map[idCacheKey]idCacheResult
 }
 
 // normalizeFields lowercases the injected field keys for case-insensitive
@@ -468,16 +482,22 @@ func (r *resolver) resolveStringValue(fd FieldDef, field string, s *StringValue)
 			return ResolvedValue{}, &ResolveError{Offset: s.Offset,
 				Msg: fmt.Sprintf("could not resolve %s id %q locally; use the display name", field, s.Val)}
 		}
-		name, ok, err := r.opts.ResolveID(field, s.Val)
-		if err != nil {
-			return ResolvedValue{}, &ResolveError{Offset: s.Offset,
-				Msg: fmt.Sprintf("error resolving %s id %q: %v", field, s.Val, err)}
+		ck := idCacheKey{field: strings.ToLower(field), id: s.Val}
+		res, cached := r.idCache[ck]
+		if !cached {
+			name, ok, err := r.opts.ResolveID(field, s.Val)
+			if err != nil {
+				return ResolvedValue{}, &ResolveError{Offset: s.Offset,
+					Msg: fmt.Sprintf("error resolving %s id %q: %v", field, s.Val, err)}
+			}
+			res = idCacheResult{name: name, ok: ok}
+			r.idCache[ck] = res
 		}
-		if !ok {
+		if !res.ok {
 			return ResolvedValue{}, &ResolveError{Offset: s.Offset,
 				Msg: fmt.Sprintf("could not resolve %s id %q locally; use the display name", field, s.Val)}
 		}
-		return ResolvedValue{Kind: RVString, Str: name, Original: s.Val, ResolvedFromID: true}, nil
+		return ResolvedValue{Kind: RVString, Str: res.name, Original: s.Val, ResolvedFromID: true}, nil
 	}
 
 	switch fd.Kind {

@@ -83,6 +83,22 @@ func TestExplainQueryPlanHotPaths(t *testing.T) {
 			wantContain: "SEARCH fact_field_interval USING",
 			forbid:      "SCAN fact_field_interval",
 		},
+		{
+			name:        "JQL priority lower ordered by updated DESC (v28)",
+			query:       `SELECT key FROM issues WHERE LOWER(priority) = 'high' ORDER BY updated DESC`,
+			wantContain: "SEARCH issues USING INDEX idx_issues_priority_lower",
+			forbid:      "USE TEMP B-TREE FOR ORDER BY",
+		},
+		{
+			name:        "JQL ORDER BY priority rank covering index (v28)",
+			query:       `SELECT MIN(p.rank) FROM priorities p WHERE p.name = 'High'`,
+			wantContain: "SEARCH p USING COVERING INDEX idx_priorities_name",
+		},
+		{
+			name:        "users table PK lookup (v28)",
+			query:       `SELECT display_name FROM users WHERE account_id = '5f8a1234'`,
+			wantContain: "SEARCH users USING INDEX sqlite_autoindex_users_1",
+		},
 	}
 
 	for _, tc := range cases {

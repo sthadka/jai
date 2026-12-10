@@ -23,8 +23,8 @@ func TestEmitOperatorTable(t *testing.T) {
 		{
 			name:   "neq excludes empty",
 			jql:    `project != ROX`,
-			duck:   "lower(COALESCE(project,'')) NOT IN ('', lower('ROX'))",
-			sqlite: "lower(COALESCE(project,'')) NOT IN ('', lower('ROX'))",
+			duck:   "(project IS NOT NULL AND project != '' AND lower(project) != lower('ROX'))",
+			sqlite: "(project IS NOT NULL AND project != '' AND lower(project) != lower('ROX'))",
 		},
 		{
 			name:   "in",
@@ -35,8 +35,8 @@ func TestEmitOperatorTable(t *testing.T) {
 		{
 			name:   "not in excludes empty",
 			jql:    `status not in (New, Done)`,
-			duck:   "lower(COALESCE(status,'')) NOT IN ('', lower('New'),lower('Done'))",
-			sqlite: "lower(COALESCE(status,'')) NOT IN ('', lower('New'),lower('Done'))",
+			duck:   "(status IS NOT NULL AND status != '' AND lower(status) NOT IN (lower('New'),lower('Done')))",
+			sqlite: "(status IS NOT NULL AND status != '' AND lower(status) NOT IN (lower('New'),lower('Done')))",
 		},
 		{
 			name:   "contains",
@@ -102,7 +102,7 @@ func TestEmitOperatorTable(t *testing.T) {
 			name:   "array in",
 			jql:    `labels in (a, b)`,
 			duck:   "(list_contains(CAST(labels AS JSON)::VARCHAR[], 'a') OR list_contains(CAST(labels AS JSON)::VARCHAR[], 'b'))",
-			sqlite: "(EXISTS (SELECT 1 FROM json_each(labels) WHERE value = 'a') OR EXISTS (SELECT 1 FROM json_each(labels) WHERE value = 'b'))",
+			sqlite: "EXISTS (SELECT 1 FROM json_each(labels) WHERE value IN ('a','b'))",
 		},
 	}
 
@@ -120,10 +120,10 @@ func TestEmitOperatorTable(t *testing.T) {
 // column must never match (design §8.3).
 func TestEmitNeqEmptySemantics(t *testing.T) {
 	r := mustTranslate(t, `priority != High`, translateOpts(SQLite))
-	wantFragments(t, r.SQL, "lower(COALESCE(priority,'')) NOT IN ('', lower('High'))")
+	wantFragments(t, r.SQL, "(priority IS NOT NULL AND priority != '' AND lower(priority) != lower('High'))")
 
 	r = mustTranslate(t, `priority not in (High, Low)`, translateOpts(DuckDB))
-	wantFragments(t, r.SQL, "lower(COALESCE(priority,'')) NOT IN ('', lower('High'),lower('Low'))")
+	wantFragments(t, r.SQL, "(priority IS NOT NULL AND priority != '' AND lower(priority) NOT IN (lower('High'),lower('Low')))")
 }
 
 // TestEmitLiteralEscaping verifies single quotes in literals are doubled and an
