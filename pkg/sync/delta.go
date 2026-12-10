@@ -373,7 +373,7 @@ func (e *Engine) DeltaSync(ctx context.Context, opts DeltaOptions) (*DeltaResult
 		keys := make([]string, 0, len(page))
 		for _, iss := range page {
 			if iss.ID != "" {
-				ids = append(ids, iss.ID)
+				ids = append(ids, string(iss.ID))
 			} else if iss.Key != "" {
 				keys = append(keys, iss.Key)
 			}
@@ -395,9 +395,9 @@ func (e *Engine) DeltaSync(ctx context.Context, opts DeltaOptions) (*DeltaResult
 			}
 
 			var storedUpdated string
-			ref := iss.ID
+			ref := string(iss.ID)
 			if iss.ID != "" {
-				storedUpdated = storedByID[iss.ID]
+				storedUpdated = storedByID[string(iss.ID)]
 			} else {
 				ref = iss.Key
 				storedUpdated = storedByKey[iss.Key]
@@ -422,7 +422,7 @@ func (e *Engine) DeltaSync(ctx context.Context, opts DeltaOptions) (*DeltaResult
 			}
 			targets = append(targets, changedTarget{
 				ref:   ref,
-				id:    iss.ID,
+				id:    string(iss.ID),
 				key:   iss.Key,
 				isNew: isNew,
 			})
@@ -460,40 +460,23 @@ func (e *Engine) DeltaSync(ctx context.Context, opts DeltaOptions) (*DeltaResult
 			return res, fmt.Errorf("hydrating changed issues: %w", err)
 		}
 
+		compiledFM := CompileFieldMap(fieldMap)
 		returnedIDs := make(map[string]struct{}, len(bulkResp.Issues))
 		returnedKeys := make(map[string]struct{}, len(bulkResp.Issues))
 		bundles := make([]*db.IssueBundle, 0, len(bulkResp.Issues))
 		for _, apiIssue := range bulkResp.Issues {
 			if apiIssue.ID != "" {
-				returnedIDs[apiIssue.ID] = struct{}{}
+				returnedIDs[string(apiIssue.ID)] = struct{}{}
 			}
 			if apiIssue.Key != "" {
 				returnedKeys[apiIssue.Key] = struct{}{}
 			}
-			rawBytes, err := json.Marshal(apiIssue)
+			b, err := DenormalizeBundle(apiIssue, compiledFM)
 			if err != nil {
 				continue
 			}
-			issue, extra, err := Denormalize(rawBytes, fieldMap)
-			if err != nil {
-				continue
-			}
-			if issue.Updated > maxUpdated {
-				maxUpdated = issue.Updated
-			}
-			b := &db.IssueBundle{
-				Issue:       issue,
-				Extra:       extra,
-				Links:       ExtractIssueLinks(apiIssue.Key, rawBytes),
-				UpdateLinks: true,
-			}
-			if comments, err := ExtractComments(apiIssue.Key, rawBytes); err == nil {
-				b.Comments = comments
-				b.UpdateCommentsText = len(comments) > 0
-			}
-			if attachments, err := ExtractAttachments(apiIssue.Key, rawBytes); err == nil && attachments != nil {
-				b.Attachments = attachments
-				b.UpdateAttachments = true
+			if b.Issue.Updated > maxUpdated {
+				maxUpdated = b.Issue.Updated
 			}
 			bundles = append(bundles, b)
 		}

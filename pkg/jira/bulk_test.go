@@ -135,7 +135,7 @@ func TestBulkFetchIssues_Chunking(t *testing.T) {
 		batchSizes = append(batchSizes, len(req.IDs))
 		issues := make([]*Issue, len(req.IDs))
 		for i, id := range req.IDs {
-			issues[i] = &Issue{ID: id, Key: "ENG-" + id, Fields: json.RawMessage(`{"summary":"ok"}`)}
+			issues[i] = &Issue{ID: FlexID(id), Key: "ENG-" + id, Fields: json.RawMessage(`{"summary":"ok"}`)}
 		}
 		json.NewEncoder(w).Encode(BulkFetchIssuesResult{Issues: issues})
 	}))

@@ -87,21 +87,11 @@ func benchmarkFieldMapAndIssue() (map[string]*db.FieldMapping, *jira.Issue) {
 
 func BenchmarkDenormalizeBundle(b *testing.B) {
 	fieldMap, apiIssue := benchmarkFieldMapAndIssue()
+	compiled := CompileFieldMap(fieldMap)
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
-		rawBytes, err := json.Marshal(apiIssue)
-		if err != nil {
-			b.Fatal(err)
-		}
-		if _, _, err := Denormalize(rawBytes, fieldMap); err != nil {
-			b.Fatal(err)
-		}
-		_ = ExtractIssueLinks(apiIssue.Key, rawBytes)
-		if _, err := ExtractComments(apiIssue.Key, rawBytes); err != nil {
-			b.Fatal(err)
-		}
-		if _, err := ExtractAttachments(apiIssue.Key, rawBytes); err != nil {
+		if _, err := DenormalizeBundle(apiIssue, compiled); err != nil {
 			b.Fatal(err)
 		}
 	}

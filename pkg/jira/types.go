@@ -14,45 +14,55 @@ type SearchResponse struct {
 	WarningMessages []string `json:"warningMessages"`
 }
 
-// Issue is a Jira issue from the API.
-type Issue struct {
-	ID     string          `json:"id"`
-	Key    string          `json:"key"`
-	Fields json.RawMessage `json:"fields"`
-}
+// FlexID decodes a Jira numeric or quoted-string ID without reflection or
+// nested json.Unmarshal.
+type FlexID string
 
-// UnmarshalJSON decodes an issue, tolerating a numeric or string "id". Jira's
-// REST search/issue endpoints return id as a quoted string, but some payloads
-// (agile, webhooks) emit it as a bare JSON number; accept both so a move/rename
-// sync never fails to parse the stable numeric identity.
-func (i *Issue) UnmarshalJSON(b []byte) error {
-	var a struct {
-		ID     json.RawMessage `json:"id"`
-		Key    string          `json:"key"`
-		Fields json.RawMessage `json:"fields"`
+// UnmarshalJSON accepts quoted strings ("12345"), bare numbers (12345), and null.
+func (f *FlexID) UnmarshalJSON(b []byte) error {
+	// Trim ASCII whitespace without allocating.
+	start, end := 0, len(b)
+	for start < end && (b[start] == ' ' || b[start] == '\t' || b[start] == '\n' || b[start] == '\r') {
+		start++
 	}
-	if err := json.Unmarshal(b, &a); err != nil {
-		return err
+	for end > start && (b[end-1] == ' ' || b[end-1] == '\t' || b[end-1] == '\n' || b[end-1] == '\r') {
+		end--
 	}
-	i.Key = a.Key
-	i.Fields = a.Fields
-	i.ID = flexID(a.ID)
+	b = b[start:end]
+	if len(b) == 0 || (len(b) == 4 && string(b) == "null") {
+		*f = ""
+		return nil
+	}
+	if b[0] == '"' && len(b) >= 2 && b[len(b)-1] == '"' {
+		inner := b[1 : len(b)-1]
+		// Fast path: no escape sequences (99.99% of Jira numeric IDs).
+		hasEscape := false
+		for _, c := range inner {
+			if c == '\\' {
+				hasEscape = true
+				break
+			}
+		}
+		if !hasEscape {
+			*f = FlexID(inner)
+			return nil
+		}
+		var s string
+		if err := json.Unmarshal(b, &s); err != nil {
+			return err
+		}
+		*f = FlexID(s)
+		return nil
+	}
+	*f = FlexID(b)
 	return nil
 }
 
-// flexID renders a JSON id token (quoted string or bare number) as a string.
-func flexID(raw json.RawMessage) string {
-	s := strings.TrimSpace(string(raw))
-	if s == "" || s == "null" {
-		return ""
-	}
-	if s[0] == '"' {
-		var unquoted string
-		if err := json.Unmarshal(raw, &unquoted); err == nil {
-			return unquoted
-		}
-	}
-	return s
+// Issue is a Jira issue from the API.
+type Issue struct {
+	ID     FlexID          `json:"id"`
+	Key    string          `json:"key"`
+	Fields json.RawMessage `json:"fields"`
 }
 
 // IssueFields contains the commonly-accessed fields from an issue.
@@ -115,14 +125,11 @@ type IssueFields struct {
 			Inward  string `json:"inward"`
 			Outward string `json:"outward"`
 		} `json:"type"`
-		InwardIssue *struct {
-			Key string `json:"key"`
-		} `json:"inwardIssue"`
-		OutwardIssue *struct {
-			Key string `json:"key"`
-		} `json:"outwardIssue"`
+		InwardIssue  *LinkedIssueRef `json:"inwardIssue"`
+		OutwardIssue *LinkedIssueRef `json:"outwardIssue"`
 	} `json:"issuelinks"`
 	Creator *struct {
+		AccountID    string `json:"accountId"`
 		DisplayName  string `json:"displayName"`
 		EmailAddress string `json:"emailAddress"`
 	} `json:"creator"`
@@ -141,6 +148,31 @@ type IssueFields struct {
 	AffectsVersions          []struct {
 		Name string `json:"name"`
 	} `json:"versions"`
+	Attachment []IssueAttachment `json:"attachment"`
+}
+
+// LinkedIssueRef is the inward or outward target of a Jira issue link.
+type LinkedIssueRef struct {
+	Key    string `json:"key"`
+	Fields struct {
+		Summary string `json:"summary"`
+		Status  *struct {
+			Name string `json:"name"`
+		} `json:"status"`
+	} `json:"fields"`
+}
+
+// IssueAttachment is an attachment entry inside IssueFields.
+type IssueAttachment struct {
+	ID       int    `json:"id"`
+	Filename string `json:"filename"`
+	Size     int    `json:"size"`
+	MimeType string `json:"mimeType"`
+	Author   struct {
+		DisplayName string `json:"displayName"`
+	} `json:"author"`
+	Created string `json:"created"`
+	Content string `json:"content"`
 }
 
 // Comment is a Jira comment from the API.
@@ -291,23 +323,74 @@ type Transition struct {
 	Name string `json:"name"`
 }
 
+const maxADFDepth = 64
+
+// firstNonSpaceByte returns the first non-whitespace byte of b, or 0 if empty.
+func firstNonSpaceByte(b []byte) byte {
+	for _, c := range b {
+		if c != ' ' && c != '\t' && c != '\n' && c != '\r' {
+			return c
+		}
+	}
+	return 0
+}
+
+// adfPlainNode is a lightweight ADF node used by ADFToPlaintext (omits Marks/Attrs).
+type adfPlainNode struct {
+	Type    string         `json:"type"`
+	Text    string         `json:"text"`
+	Content []adfPlainNode `json:"content"`
+}
+
+func (n *adfPlainNode) writePlaintext(sb *strings.Builder, depth int) {
+	if depth > maxADFDepth {
+		return
+	}
+	switch n.Type {
+	case "text":
+		sb.WriteString(n.Text)
+		return
+	case "hardBreak", "rule":
+		sb.WriteByte('\n')
+		return
+	}
+	isListOrDoc := n.Type == "doc" || n.Type == "bulletList" || n.Type == "orderedList"
+	for i := range n.Content {
+		n.Content[i].writePlaintext(sb, depth+1)
+		if isListOrDoc && i < len(n.Content)-1 {
+			sb.WriteByte('\n')
+		}
+	}
+	switch n.Type {
+	case "paragraph", "heading", "listItem":
+		sb.WriteByte('\n')
+	}
+}
+
 // ADFToPlaintext converts an Atlassian Document Format JSON blob to plain text.
 func ADFToPlaintext(raw json.RawMessage) string {
-	if raw == nil {
+	first := firstNonSpaceByte(raw)
+	if first == 0 || first == 'n' { // empty or null
 		return ""
 	}
-
-	// Handle plain string (older Jira versions or simple fields).
-	var s string
-	if err := json.Unmarshal(raw, &s); err == nil {
-		return s
+	if first == '"' {
+		var s string
+		if err := json.Unmarshal(raw, &s); err == nil {
+			return s
+		}
+		return ""
 	}
-
-	var node adfNode
+	if first != '{' {
+		return ""
+	}
+	var node adfPlainNode
 	if err := json.Unmarshal(raw, &node); err != nil {
 		return ""
 	}
-	return strings.TrimSpace(node.plaintext())
+	var sb strings.Builder
+	sb.Grow(len(raw) / 3)
+	node.writePlaintext(&sb, 0)
+	return strings.TrimSpace(sb.String())
 }
 
 type adfNode struct {
@@ -323,39 +406,21 @@ type adfMark struct {
 	Attrs map[string]json.RawMessage `json:"attrs"`
 }
 
-func (n *adfNode) plaintext() string {
-	switch n.Type {
-	case "text":
-		return n.Text
-	case "hardBreak", "rule":
-		return "\n"
-	}
-
-	var sb strings.Builder
-	for i, child := range n.Content {
-		sb.WriteString(child.plaintext())
-		if n.Type == "doc" || n.Type == "bulletList" || n.Type == "orderedList" {
-			if i < len(n.Content)-1 {
-				sb.WriteString("\n")
-			}
-		}
-	}
-
-	switch n.Type {
-	case "paragraph", "heading", "listItem":
-		return sb.String() + "\n"
-	}
-	return sb.String()
-}
-
 // ADFToMarkdown converts an Atlassian Document Format JSON blob to markdown text.
 func ADFToMarkdown(raw json.RawMessage) string {
-	if raw == nil {
+	first := firstNonSpaceByte(raw)
+	if first == 0 || first == 'n' {
 		return ""
 	}
-	var s string
-	if err := json.Unmarshal(raw, &s); err == nil {
-		return s
+	if first == '"' {
+		var s string
+		if err := json.Unmarshal(raw, &s); err == nil {
+			return s
+		}
+		return ""
+	}
+	if first != '{' {
+		return ""
 	}
 	var node adfNode
 	if err := json.Unmarshal(raw, &node); err != nil {
@@ -365,6 +430,9 @@ func ADFToMarkdown(raw json.RawMessage) string {
 }
 
 func (n *adfNode) markdown(depth int) string {
+	if depth > maxADFDepth {
+		return ""
+	}
 	switch n.Type {
 	case "text":
 		return adfApplyMarks(n.Text, n.Marks)

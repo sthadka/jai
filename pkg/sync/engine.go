@@ -646,18 +646,15 @@ func (e *Engine) syncSource(ctx context.Context, src config.SyncSource, full, re
 		}
 		storedByKey, _ := e.db.GetIssuesUpdatedByKey(pageKeys)
 
+		compiledFM := CompileFieldMap(fieldMap)
 		bundles := make([]*db.IssueBundle, 0, len(page))
 		for _, apiIssue := range page {
 			total++
-			rawBytes, err := json.Marshal(apiIssue)
+			b, err := DenormalizeBundle(apiIssue, compiledFM)
 			if err != nil {
 				continue
 			}
-
-			issue, extra, err := Denormalize(rawBytes, fieldMap)
-			if err != nil {
-				continue
-			}
+			issue := b.Issue
 
 			// Track max updated for resume cursor regardless of skip.
 			if issue.Updated > lastUpdated {
@@ -681,21 +678,6 @@ func (e *Engine) syncSource(ctx context.Context, src config.SyncSource, full, re
 				} else if existingUpdated != issue.Updated {
 					updatedCount++
 				}
-			}
-
-			b := &db.IssueBundle{
-				Issue:       issue,
-				Extra:       extra,
-				Links:       ExtractIssueLinks(apiIssue.Key, rawBytes),
-				UpdateLinks: true,
-			}
-			if comments, err := ExtractComments(apiIssue.Key, rawBytes); err == nil {
-				b.Comments = comments
-				b.UpdateCommentsText = len(comments) > 0
-			}
-			if attachments, err := ExtractAttachments(apiIssue.Key, rawBytes); err == nil && attachments != nil {
-				b.Attachments = attachments
-				b.UpdateAttachments = true
 			}
 			bundles = append(bundles, b)
 		}
