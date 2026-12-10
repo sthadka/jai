@@ -11,6 +11,9 @@ import (
 	"github.com/yuin/goldmark/text"
 )
 
+// gfmMarkdown is a concurrency-safe package-level goldmark parser singleton.
+var gfmMarkdown = goldmark.New(goldmark.WithExtensions(extension.GFM))
+
 // MarkdownToADF parses GitHub-flavored Markdown into an Atlassian Document
 // Format (ADF) document, the structured shape Jira Cloud's REST v3 API requires
 // for rich-text fields (description, environment, multi-line text customs).
@@ -19,8 +22,6 @@ import (
 // task lists (- [ ] / - [x]), blockquotes, thematic breaks, fenced/indented code
 // blocks, and the strong/em/strikethrough/code/link inline marks. Plain text is a
 // valid subset and converts to simple paragraphs.
-// gfmMarkdown is a concurrency-safe package-level goldmark parser singleton.
-var gfmMarkdown = goldmark.New(goldmark.WithExtensions(extension.GFM))
 
 func MarkdownToADF(src string) map[string]interface{} {
 	src = strings.ReplaceAll(src, "\r\n", "\n")

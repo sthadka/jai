@@ -3,6 +3,7 @@ package sync
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/sthadka/jai/v7/pkg/jira"
@@ -542,5 +543,68 @@ func TestDenormalize_StartDateExtraction(t *testing.T) {
 	}
 	if issue2.StartDate != "2026-05-01T00:00:00Z" {
 		t.Errorf("fallback StartDate = %q, want 2026-05-01T00:00:00Z", issue2.StartDate)
+	}
+}
+
+func TestDenormalizeBundle_FidelityAndCustomFields(t *testing.T) {
+	rawFields := json.RawMessage(`{
+		"summary": "Bundle fidelity test",
+		"project": {"key": "ENG"},
+		"status": {"name": "In Progress", "statusCategory": {"name": "In Progress"}},
+		"assignee": {"accountId": "acc-1", "displayName": "Alice", "emailAddress": "alice@example.com"},
+		"reporter": {"accountId": "acc-2", "displayName": "Bob"},
+		"issuelinks": [{
+			"id": "L1",
+			"type": {"inward": "is blocked by", "outward": "blocks"},
+			"outwardIssue": {"key": "ENG-99", "fields": {"summary": "Downstream", "status": {"name": "Open"}}}
+		}],
+		"attachment": [
+			{"id": "10001", "filename": "str-id.txt", "size": 12, "mimeType": "text/plain", "author": {"displayName": "Alice"}, "created": "2025-01-01T00:00:00.000+0000", "content": "https://x/1"},
+			{"id": 10002, "filename": "int-id.txt", "size": 34, "mimeType": "text/plain", "author": {"displayName": "Bob"}, "created": "2025-01-01T00:00:00.000+0000", "content": "https://x/2"}
+		],
+		"customfield_10015": "2026-03-10",
+		"customfield_20001": "promoted-val",
+		"customfield_20002": "sparse-val"
+	}`)
+	fm := map[string]*db.FieldMapping{
+		"customfield_20001": {JiraID: "customfield_20001", JiraName: "Promoted", Name: "promoted_col", Type: "text", IsCustom: true, IsColumn: true},
+		"customfield_20002": {JiraID: "customfield_20002", JiraName: "Sparse", Name: "sparse_col", Type: "text", IsCustom: true, IsColumn: false},
+	}
+	compiled := CompileFieldMap(fm)
+	apiIssue := &jira.Issue{ID: "42", Key: "ENG-42", Fields: rawFields}
+
+	b, users, err := DenormalizeBundle(apiIssue, compiled)
+	if err != nil {
+		t.Fatalf("DenormalizeBundle: %v", err)
+	}
+	if b.Issue.ID != "42" || b.Issue.Key != "ENG-42" || b.Issue.StartDate != "2026-03-10T00:00:00Z" {
+		t.Fatalf("unexpected Issue: %+v", b.Issue)
+	}
+	// RawJSON must be valid JSON preserving id, key, and fields.
+	var roundTrip map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(b.Issue.RawJSON), &roundTrip); err != nil {
+		t.Fatalf("RawJSON invalid JSON: %v", err)
+	}
+	if string(roundTrip["key"]) != `"ENG-42"` || len(roundTrip["fields"]) == 0 {
+		t.Fatalf("RawJSON lost fields: %s", b.Issue.RawJSON)
+	}
+	// Promoted vs sparse custom fields.
+	if b.Extra["promoted_col"] != "promoted-val" {
+		t.Errorf("promoted_col = %v, want promoted-val", b.Extra["promoted_col"])
+	}
+	if cf, _ := b.Extra["custom_fields"].(string); !strings.Contains(cf, `"customfield_20002":"sparse-val"`) {
+		t.Errorf("custom_fields = %q, want customfield_20002", cf)
+	}
+	// Both string ("10001") and numeric (10002) attachment IDs decoded cleanly.
+	if len(b.Attachments) != 2 || b.Attachments[0].ID != 10001 || b.Attachments[1].ID != 10002 {
+		t.Fatalf("attachments = %+v, want IDs 10001 and 10002", b.Attachments)
+	}
+	// Direct typed link summary & status.
+	if len(b.Links) != 1 || b.Links[0].LinkedSummary != "Downstream" || b.Links[0].LinkedStatus != "Open" {
+		t.Fatalf("links = %+v", b.Links)
+	}
+	// Users extracted in the same pass.
+	if len(users) != 2 {
+		t.Fatalf("users = %+v, want 2 (Alice, Bob)", users)
 	}
 }

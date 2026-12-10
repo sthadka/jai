@@ -91,7 +91,7 @@ func BenchmarkDenormalizeBundle(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
-		if _, err := DenormalizeBundle(apiIssue, compiled); err != nil {
+		if _, _, err := DenormalizeBundle(apiIssue, compiled); err != nil {
 			b.Fatal(err)
 		}
 	}

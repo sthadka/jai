@@ -93,15 +93,30 @@ func TestFlexIDDecodeAndDeepADFDepthGuard(t *testing.T) {
 		}
 	}
 
-	// Build 100-level nested ADF (> maxADFDepth=64): must return without stack overflow.
-	var b []byte
-	for range 100 {
-		b = append(b, `{"type":"blockquote","content":[`...)
+	// Build 100-level nested ADF (> maxADFDepth=64): must truncate to empty without stack overflow.
+	buildNested := func(levels int, leaf string) json.RawMessage {
+		var b []byte
+		for range levels {
+			b = append(b, `{"type":"blockquote","content":[`...)
+		}
+		b = append(b, `{"type":"text","text":"`+leaf+`"}`...)
+		for range levels {
+			b = append(b, `]}`...)
+		}
+		return json.RawMessage(b)
 	}
-	b = append(b, `{"type":"text","text":"deep"}`...)
-	for range 100 {
-		b = append(b, `]}`...)
+	deep := buildNested(100, "deep")
+	if got := ADFToPlaintext(deep); got != "" {
+		t.Errorf("ADFToPlaintext(depth=100) = %q, want empty (truncated at maxADFDepth)", got)
 	}
-	_ = ADFToPlaintext(json.RawMessage(b))
-	_ = ADFToMarkdown(json.RawMessage(b))
+	if got := ADFToMarkdown(deep); got != "" {
+		t.Errorf("ADFToMarkdown(depth=100) = %q, want empty (truncated at maxADFDepth)", got)
+	}
+	shallow := buildNested(5, "ok")
+	if got := ADFToPlaintext(shallow); got != "ok" {
+		t.Errorf("ADFToPlaintext(depth=5) = %q, want ok", got)
+	}
+	if got := ADFToMarkdown(shallow); got == "" || got[len(got)-2:] != "ok" {
+		t.Errorf("ADFToMarkdown(depth=5) = %q, want ending with ok", got)
+	}
 }
