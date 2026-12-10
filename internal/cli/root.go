@@ -309,7 +309,7 @@ var commandGroups = []struct {
 	{"write", "Writing to Jira:", []string{"create", "update", "set", "comment", "transition", "clone", "link", "watch", "unwatch", "push"}},
 	{"data", "Sync & Data:", []string{"sync", "rank", "status", "db"}},
 	{"insight", "Schema & Metrics:", []string{"fields", "schema", "metrics"}},
-	{"interface", "Interfaces & Agents:", []string{"tui", "serve", "prime"}},
+	{"interface", "Interfaces & Agents:", []string{"serve", "prime"}},
 	{"setup", "Setup & Configuration:", []string{"init", "snippet"}},
 }
 

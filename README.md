@@ -2,7 +2,7 @@
 
 **Query Jira with SQL.**
 
-jai syncs your Jira Cloud data to a local SQLite database and exposes it through SQL queries, a full-screen TUI, and structured JSON output for AI agents.
+jai syncs your Jira Cloud data to a local SQLite database and exposes it through SQL queries, CLI commands, an MCP server, and structured JSON output for AI agents.
 
 ```
 $ jai sync
@@ -14,8 +14,6 @@ ROX-4821   Fix auth token expiry bug            In Progress
 ROX-4756   Migrate CI to new runner pool        To Do
 ROX-4712   Update RBAC docs for v4.5            To Do
 (3 rows)
-
-$ jai tui
 ```
 
 ---
@@ -30,7 +28,6 @@ jai takes a different approach: sync once to a local SQLite database, then query
 - **Instant queries** from local SQLite. No waiting for the API.
 - **Full SQL power** — JOINs, aggregations, CTEs, window functions, FTS5. Things JQL will never do.
 - **Write-through by default.** Changes push to Jira immediately. Use `--queue` / `-q` to defer writes for offline use.
-- **Full-screen TUI** that replaces the Jira web UI for daily workflows.
 
 ---
 
@@ -61,9 +58,6 @@ jai init
 
 # 3. Query
 jai query "SELECT key, summary, status FROM issues LIMIT 10"
-
-# 4. Launch the TUI
-jai tui
 ```
 
 `jai init` walks through connection setup, project selection, and runs the first sync. Takes under 5 minutes.
@@ -314,22 +308,9 @@ Background sync runs automatically on a configurable interval (default: 15m).
 
 ---
 
-## TUI
+## Named views
 
-`jai tui` opens a full-screen terminal UI powered by local SQLite — instant, smooth, works offline.
-
-**Features:**
-- Tab-based navigation between named views
-- Sortable, scrollable, filterable table (`/` to filter, `s` to sort)
-- Issue detail pane with full field list (`Enter` to open)
-- Group by any column (`g`)
-- Color rules — stale items, blockers, priorities highlighted automatically
-- Status summary bar — "12 To Do | 8 In Progress | 3 Done"
-- Background sync with live refresh indicator
-- Quick actions: `e` edit field, `c` comment, `o` open in browser
-- Vim-style navigation (`j`/`k`, `gg`/`G`, `Ctrl-d`/`Ctrl-u`)
-
-Views are defined in YAML and shared between TUI tabs and `jai view <name>`:
+Save recurring SQL queries as named views in YAML and run them with `jai view <name>` (with `--json`, `--format csv`, etc.):
 
 ```yaml
 views:
@@ -342,12 +323,6 @@ views:
         AND status_category != 'Done'
       ORDER BY priority DESC, updated DESC
     columns: [key, summary, status, priority]
-    status_summary: true
-    color_rules:
-      - field: priority
-        condition: equals
-        value: Blocker
-        color: "#dd4444"
 
   - name: stale-bugs
     title: Stale Bugs
@@ -359,15 +334,6 @@ views:
         AND updated < datetime('now', '-28 days')
       ORDER BY updated ASC
     columns: [key, summary, assignee, updated]
-    color_rules:
-      - field: updated
-        condition: older_than
-        value: 56d
-        color: "#dd4444"
-      - field: updated
-        condition: older_than
-        value: 28d
-        color: "#e1c233"
 ```
 
 ---
@@ -591,7 +557,6 @@ alias jai-client='jai --config ~/.config/jai/client.yaml'
 | `jai deps <key>` | Show issue dependencies in tree format (`--depth`, `--project`) |
 | `jai push` | Push queued changes to Jira (only needed after `--queue`) |
 | `jai serve` | Start MCP server for AI agent integration |
-| `jai tui` | Launch full-screen TUI |
 | `jai completion <shell>` | Generate shell completions (bash/zsh/fish) |
 
 Global flags: `--json`, `--fields`, `--format`, `--no-sync`, `--wait-sync`, `--config`, `--db`

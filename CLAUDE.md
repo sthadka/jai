@@ -1,6 +1,6 @@
 # jai
 
-Go CLI that syncs Jira Cloud to local SQLite and exposes it via SQL, CLI, and TUI.
+Go CLI that syncs Jira Cloud to local SQLite and exposes it via SQL, CLI, and MCP.
 
 ## Build & Test
 
@@ -25,7 +25,7 @@ go test -tags fts5 -run TestFunctionName ./internal/cli/...
 - **Conventional commits**: `feat:`, `fix:`, `chore:`, `refactor:`, `test:`, `docs:`
 - **Linter**: govet, staticcheck, unused, ineffassign (see `.golangci.yml`)
 - **Error handling**: Return `fmt.Errorf("context: %w", err)` — wrap, don't swallow
-- **Output modes**: All commands support `--json` for agent consumption. Human output uses lipgloss tables. Use `output.JSON()`/`output.Table()` from `internal/output/`
+- **Output modes**: All commands support `--json` for agent consumption. Human output uses aligned tables. Use `output.JSON()`/`output.Table()` from `pkg/output/`
 - **Write operations**: Default is write-through to Jira. `--queue` defers to `pending_changes` table, flushed by `jai push`
 
 ## Architecture
@@ -39,14 +39,13 @@ internal/
   jira/                  → HTTP client, pagination, ADF→plaintext, writes
   sync/                  → incremental/full sync, denormalization, deletions
   query/                 → SQL execution, template vars, result formatting
-  tui/                   → bubbletea full-screen app
   output/                → JSON/table formatting, schema introspection
 ```
 
 **DB-first**: SQLite is the source of truth for reads. No read command hits Jira directly. All Jira fields stored as raw JSON and denormalized into queryable columns. Custom field names auto-discovered via `field_map` table.
 
 **Reference docs** (read before implementing features):
-- `docs/spec.md` — data models, API surface, TUI design, sync engine
+- `docs/spec.md` — data models, API surface, sync engine
 - `docs/plan.md` — phased task breakdown (source of truth for what to build)
 - `docs/idea.md` — high-level overview and motivation
 

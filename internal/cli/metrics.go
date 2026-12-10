@@ -35,8 +35,8 @@ var metricsCmd = &cobra.Command{
 
 With no arguments, lists the available metrics. With a metric name, runs that
 metric and renders it with the shared output formatters (table, json, csv, tsv,
-markdown). Every metric is routed through internal/metrics so the CLI, MCP and
-TUI never fork the SQL or the policy.
+markdown). Every metric is routed through pkg/metrics so the CLI and MCP
+never fork the SQL or the policy.
 
 Examples:
   jai metrics                       # list available metrics
