@@ -6,6 +6,7 @@ import (
 	"iter"
 	"net/url"
 	"strconv"
+	"sync"
 	"strings"
 )
 
@@ -84,45 +85,113 @@ func BulkFetchBatchLimit(fields, expand []string) int {
 	return BulkFetchScalarLimit
 }
 
-// BulkFetchIssuesIter streams POST /rest/api/3/issue/bulkfetch batches as they
-// arrive so callers can denormalize and persist without buffering all issues in RAM.
+// BulkFetchIssuesIter streams POST /rest/api/3/issue/bulkfetch batches using a
+// bounded parallel worker pool so callers can denormalize and persist batches
+// as they arrive without buffering all issues in RAM.
 func (c *Client) BulkFetchIssuesIter(ctx context.Context, idsOrKeys []string, opts BulkFetchIssuesOptions) iter.Seq2[*BulkFetchIssuesResult, error] {
 	return func(yield func(*BulkFetchIssuesResult, error) bool) {
 		if len(idsOrKeys) == 0 {
 			return
 		}
 		batchSize := BulkFetchBatchLimit(opts.Fields, opts.Expand)
+		var batches [][]string
 		for i := 0; i < len(idsOrKeys); i += batchSize {
-			if err := ctx.Err(); err != nil {
-				yield(nil, err)
-				return
-			}
 			end := i + batchSize
 			if end > len(idsOrKeys) {
 				end = len(idsOrKeys)
 			}
-			reqBody := map[string]any{
-				"issueIdsOrKeys": idsOrKeys[i:end],
+			batches = append(batches, idsOrKeys[i:end])
+		}
+
+		workers := min(4, len(batches))
+		if workers <= 1 {
+			for _, batch := range batches {
+				if err := ctx.Err(); err != nil {
+					yield(nil, err)
+					return
+				}
+				page, err := c.fetchIssueBatch(ctx, batch, opts)
+				if err != nil {
+					yield(nil, err)
+					return
+				}
+				if !yield(page, nil) {
+					return
+				}
 			}
-			if len(opts.Fields) > 0 {
-				reqBody["fields"] = opts.Fields
-			}
-			if len(opts.Expand) > 0 {
-				reqBody["expand"] = opts.Expand
-			}
-			if opts.FieldsByKeys {
-				reqBody["fieldsByKeys"] = true
-			}
-			var page BulkFetchIssuesResult
-			if err := c.postDecode(ctx, "/rest/api/3/issue/bulkfetch", reqBody, &page); err != nil {
-				yield(nil, err)
+			return
+		}
+
+		iterCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		type batchRes struct {
+			page *BulkFetchIssuesResult
+			err  error
+		}
+		jobs := make(chan []string, len(batches))
+		for _, b := range batches {
+			jobs <- b
+		}
+		close(jobs)
+		results := make(chan batchRes, workers)
+		var wg sync.WaitGroup
+		for range workers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for batch := range jobs {
+					if iterCtx.Err() != nil {
+						return
+					}
+					page, err := c.fetchIssueBatch(iterCtx, batch, opts)
+					select {
+					case results <- batchRes{page: page, err: err}:
+					case <-iterCtx.Done():
+						return
+					}
+					if err != nil {
+						cancel()
+						return
+					}
+				}
+			}()
+		}
+		go func() {
+			wg.Wait()
+			close(results)
+		}()
+
+		for res := range results {
+			if res.err != nil {
+				yield(nil, res.err)
 				return
 			}
-			if !yield(&page, nil) {
+			if !yield(res.page, nil) {
+				cancel()
 				return
 			}
 		}
 	}
+}
+
+func (c *Client) fetchIssueBatch(ctx context.Context, batch []string, opts BulkFetchIssuesOptions) (*BulkFetchIssuesResult, error) {
+	reqBody := map[string]any{
+		"issueIdsOrKeys": batch,
+	}
+	if len(opts.Fields) > 0 {
+		reqBody["fields"] = opts.Fields
+	}
+	if len(opts.Expand) > 0 {
+		reqBody["expand"] = opts.Expand
+	}
+	if opts.FieldsByKeys {
+		reqBody["fieldsByKeys"] = true
+	}
+	var page BulkFetchIssuesResult
+	if err := c.postDecode(ctx, "/rest/api/3/issue/bulkfetch", reqBody, &page); err != nil {
+		return nil, err
+	}
+	return &page, nil
 }
 
 // BulkFetchIssues fetches issues by numeric ID or key via

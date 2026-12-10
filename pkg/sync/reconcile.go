@@ -191,7 +191,7 @@ func canUseColumnFastPath(resolved []reconcileField) bool {
 			return false
 		}
 		switch rf.typ {
-		case "string", "rank", "option":
+		case "text", "string", "rank", "option":
 		default:
 			return false
 		}
@@ -208,39 +208,50 @@ func (e *Engine) fetchStoredColumns(keys []string, resolved []reconcileField) (m
 	for i, rf := range resolved {
 		cols[i+1] = `"` + strings.ReplaceAll(rf.col, `"`, `""`) + `"`
 	}
-	ph := make([]string, len(keys))
-	args := make([]any, len(keys))
-	for i, k := range keys {
-		ph[i] = "?"
-		args[i] = k
-	}
-	q := fmt.Sprintf("SELECT %s FROM issues WHERE key IN (%s)", strings.Join(cols, ", "), strings.Join(ph, ", "))
-	rows, err := e.db.ReadDB().Query(q, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
+	colList := strings.Join(cols, ", ")
 	out := make(map[string][]string, len(keys))
-	dest := make([]any, len(resolved)+1)
-	var key string
-	vals := make([]sql.NullString, len(resolved))
-	dest[0] = &key
-	for i := range resolved {
-		dest[i+1] = &vals[i]
-	}
-	for rows.Next() {
-		if err := rows.Scan(dest...); err != nil {
+	const chunkSize = 500
+	for i := 0; i < len(keys); i += chunkSize {
+		end := min(i+chunkSize, len(keys))
+		chunk := keys[i:end]
+		ph := make([]string, len(chunk))
+		args := make([]any, len(chunk))
+		for j, k := range chunk {
+			ph[j] = "?"
+			args[j] = k
+		}
+		q := fmt.Sprintf("SELECT %s FROM issues WHERE key IN (%s)", colList, strings.Join(ph, ", "))
+		rows, err := e.db.ReadDB().Query(q, args...)
+		if err != nil {
 			return nil, err
 		}
-		rowVals := make([]string, len(resolved))
-		for i, v := range vals {
-			if v.Valid {
-				rowVals[i] = v.String
-			}
+		dest := make([]any, len(resolved)+1)
+		var key string
+		vals := make([]sql.NullString, len(resolved))
+		dest[0] = &key
+		for j := range resolved {
+			dest[j+1] = &vals[j]
 		}
-		out[key] = rowVals
+		for rows.Next() {
+			if err := rows.Scan(dest...); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			rowVals := make([]string, len(resolved))
+			for j, v := range vals {
+				if v.Valid {
+					rowVals[j] = v.String
+				}
+			}
+			out[key] = rowVals
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		rows.Close()
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 // reconcileScope describes one reconcile-pass target: the freshness key under
