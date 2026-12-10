@@ -5,6 +5,8 @@ import (
 	"embed"
 	"encoding/json"
 	"fmt"
+	"github.com/sthadka/jai/v7/pkg/jql"
+	"github.com/sthadka/jai/v7/pkg/metrics/dashboard/specs"
 	"io/fs"
 	"net"
 	"net/http"
@@ -12,8 +14,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"github.com/sthadka/jai/v7/pkg/jql"
-	"github.com/sthadka/jai/v7/pkg/metrics/dashboard/specs"
 )
 
 // assets holds the single-page app and the VENDORED Apache ECharts runtime plus

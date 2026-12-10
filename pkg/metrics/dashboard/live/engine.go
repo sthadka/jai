@@ -36,6 +36,7 @@ const stderrFlushGrace = 10 * time.Millisecond
 // maxStderrBytes caps the retained DuckDB stderr buffer to 64 KiB so a
 // long-running dashboard server never leaks memory on repeated diagnostics.
 const maxStderrBytes = 64 << 10
+
 // refreshActiveGen re-binds the `g` DuckDB variable to the currently-active fact
 // generation. It is prepended to every /q query so a `metrics rebuild` that
 // publishes a new generation (and DELETEs the obsolete one) is served live
