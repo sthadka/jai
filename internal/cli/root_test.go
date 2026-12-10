@@ -1,10 +1,14 @@
 package cli
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/spf13/cobra"
 )
@@ -96,13 +100,23 @@ func TestCommandGroupsCoverEveryCommand(t *testing.T) {
 }
 
 func TestRunAutoSyncNonBlockingSkipsNetwork(t *testing.T) {
+	var hits atomic.Int32
+	block := make(chan struct{})
+	defer close(block)
+	jiraSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		select {
+		case <-block:
+		case <-r.Context().Done():
+		}
+	}))
+	defer jiraSrv.Close()
+
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "config.yaml")
-	// Point Jira at an unreachable localhost port; non-blocking CLI reads must
-	// never block on VerifyAuth even when sync_metadata is empty (stale).
 	cfg := "" +
 		"jira:\n" +
-		"  url: http://127.0.0.1:1\n" +
+		"  url: " + jiraSrv.URL + "\n" +
 		"  email: me@example.com\n" +
 		"  token: dummy\n" +
 		"db:\n" +
@@ -125,12 +139,67 @@ func TestRunAutoSyncNonBlockingSkipsNetwork(t *testing.T) {
 	root.AddCommand(queryCmd)
 	root.SetArgs([]string{"--config", cfgPath, "query", "SELECT 1 AS n"})
 
+	start := time.Now()
 	var runErr error
 	out := captureStdout(t, func() { runErr = root.Execute() })
 	if runErr != nil {
 		t.Fatalf("non-blocking stale query failed: %v", runErr)
 	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("non-blocking stale query took %v (blocked on Jira)", elapsed)
+	}
+	if got := hits.Load(); got != 0 {
+		t.Fatalf("non-blocking stale query made %d Jira HTTP requests, want 0", got)
+	}
 	if !strings.Contains(out, "1") {
 		t.Errorf("expected query result in output, got: %q", out)
+	}
+}
+
+func TestRunAutoSyncWaitSyncCallsVerifyAuth(t *testing.T) {
+	var myselfHits atomic.Int32
+	jiraSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/myself") {
+			myselfHits.Add(1)
+			w.WriteHeader(http.StatusInternalServerError) // non-auth error -> non-fatal
+			return
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer jiraSrv.Close()
+
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	cfg := "" +
+		"jira:\n" +
+		"  url: " + jiraSrv.URL + "\n" +
+		"  email: me@example.com\n" +
+		"  token: dummy\n" +
+		"db:\n" +
+		"  path: " + filepath.Join(dir, "jai.db") + "\n" +
+		"sync_sources:\n" +
+		"  - name: proj\n" +
+		"    jql: project = PROJ\n"
+	if err := os.WriteFile(cfgPath, []byte(cfg), 0600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	app := &CLI{}
+	defer func() {
+		if app.engine != nil {
+			_ = app.engine.Close()
+		}
+	}()
+	root := &cobra.Command{Use: "jai"}
+	bindRoot(root, app)
+	root.AddCommand(&cobra.Command{Use: "noop", RunE: func(cmd *cobra.Command, args []string) error { return nil }})
+	root.SetArgs([]string{"--config", cfgPath, "--wait-sync", "noop"})
+	var runErr error
+	_ = captureStdout(t, func() { runErr = root.Execute() })
+	if runErr != nil {
+		t.Fatalf("--wait-sync query failed: %v", runErr)
+	}
+	if got := myselfHits.Load(); got == 0 {
+		t.Fatal("expected --wait-sync to invoke VerifyAuth (/myself), got 0 hits")
 	}
 }
