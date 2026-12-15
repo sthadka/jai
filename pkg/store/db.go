@@ -54,7 +54,10 @@ type DB struct {
 	skipOptimizeOnClose bool
 	readOnce            sync.Once
 	readDB              *sql.DB
+	fieldMapMu          sync.RWMutex
+	fieldMapCache       []*FieldMapping
 }
+
 
 // Open opens (or creates) the SQLite database at path, applies WAL pragmas, and runs migrations.
 func Open(path string) (*DB, error) {

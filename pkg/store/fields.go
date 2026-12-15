@@ -46,11 +46,34 @@ var _ FieldMappingBatchStore = (*DB)(nil)
 // PromoteField/MarkFieldAsColumn. DiscoverFields re-upserts every field with
 // IsColumn:false on each sync, so clobbering it here would un-mark promoted
 // columns and force ensurePromotedFields to re-backfill them every run.
+func (db *DB) invalidateFieldMapCache() {
+	db.fieldMapMu.Lock()
+	db.fieldMapCache = nil
+	db.fieldMapMu.Unlock()
+}
+
+func cloneFieldMappings(src []*FieldMapping) []*FieldMapping {
+	if src == nil {
+		return nil
+	}
+	out := make([]*FieldMapping, len(src))
+	for i, f := range src {
+		if f != nil {
+			cp := *f
+			out[i] = &cp
+		}
+	}
+	return out
+}
+
 func (db *DB) UpsertFieldMapping(f *FieldMapping) error {
 	_, err := db.Exec(
 		upsertFieldMappingSQL,
 		f.JiraID, f.JiraName, f.Name, f.Type, f.ItemType, f.IsCustom, f.IsColumn, f.UserOverride, f.Searchable,
 	)
+	if err == nil {
+		db.invalidateFieldMapCache()
+	}
 	return err
 }
 
@@ -82,12 +105,16 @@ func (db *DB) UpsertFieldMappingsBatch(ctx context.Context, mappings []*FieldMap
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit field_map batch tx: %w", err)
 	}
+	db.invalidateFieldMapCache()
 	return nil
 }
 
 // MarkFieldAsColumn marks a field as having a column in the issues table.
 func (db *DB) MarkFieldAsColumn(jiraID string) error {
 	_, err := db.Exec(`UPDATE field_map SET is_column = 1 WHERE jira_id = ?`, jiraID)
+	if err == nil {
+		db.invalidateFieldMapCache()
+	}
 	return err
 }
 
@@ -119,8 +146,17 @@ func (db *DB) PromoteField(jiraID, name, colType string) error {
 	return db.MarkFieldAsColumn(jiraID)
 }
 
-// AllFieldMappings returns all field mappings.
+// AllFieldMappings returns all field mappings, served from an in-memory cache
+// invalidated on field_map mutations.
 func (db *DB) AllFieldMappings() ([]*FieldMapping, error) {
+	db.fieldMapMu.RLock()
+	if db.fieldMapCache != nil {
+		cached := cloneFieldMappings(db.fieldMapCache)
+		db.fieldMapMu.RUnlock()
+		return cached, nil
+	}
+	db.fieldMapMu.RUnlock()
+
 	rows, err := db.ReadDB().Query(`
 		SELECT jira_id, jira_name, name, type, COALESCE(item_type, ''), is_custom, is_column, user_override, searchable
 		FROM field_map ORDER BY name`,
@@ -130,7 +166,7 @@ func (db *DB) AllFieldMappings() ([]*FieldMapping, error) {
 	}
 	defer rows.Close()
 
-	var fields []*FieldMapping
+	fields := make([]*FieldMapping, 0)
 	for rows.Next() {
 		f := &FieldMapping{}
 		if err := rows.Scan(&f.JiraID, &f.JiraName, &f.Name, &f.Type, &f.ItemType, &f.IsCustom, &f.IsColumn, &f.UserOverride, &f.Searchable); err != nil {
@@ -138,8 +174,16 @@ func (db *DB) AllFieldMappings() ([]*FieldMapping, error) {
 		}
 		fields = append(fields, f)
 	}
-	return fields, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	db.fieldMapMu.Lock()
+	db.fieldMapCache = cloneFieldMappings(fields)
+	db.fieldMapMu.Unlock()
+	return fields, nil
 }
+
 
 // FieldStats holds population statistics for a single field column.
 type FieldStats struct {
