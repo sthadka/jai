@@ -789,6 +789,22 @@ var migrations = []migration{
 			return nil
 		},
 	},
+	{
+		version:     29,
+		description: "add time-range indexes on comments(created, id) and changelog(changed_at, id)",
+		up: func(tx *sql.Tx) error {
+			stmts := []string{
+				`CREATE INDEX IF NOT EXISTS idx_comments_created_id ON comments(created, id)`,
+				`CREATE INDEX IF NOT EXISTS idx_changelog_changed_at_id ON changelog(changed_at, id)`,
+			}
+			for _, s := range stmts {
+				if _, err := tx.Exec(s); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
+	},
 }
 
 // issuesKeyRenameTrigger cascades a key change (issue moved project, or project

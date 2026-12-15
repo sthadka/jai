@@ -149,7 +149,7 @@ func TestMigration28IndexesAndUsers(t *testing.T) {
 		`CREATE INDEX IF NOT EXISTS idx_changelog_issue ON changelog(issue_key)`,
 		`CREATE INDEX IF NOT EXISTS idx_ffi_gen_issue ON fact_field_interval(generation, issue_key)`,
 		`CREATE INDEX IF NOT EXISTS idx_fim_gen_issue ON fact_issue_membership(generation, issue_key)`,
-		`DELETE FROM schema_version WHERE version = 28`,
+		`DELETE FROM schema_version WHERE version >= 28`,
 	} {
 		if _, err := db.Exec(stmt); err != nil {
 			t.Fatalf("setup v27 %q: %v", stmt, err)
