@@ -58,7 +58,6 @@ type DB struct {
 	fieldMapCache       []*FieldMapping
 }
 
-
 // Open opens (or creates) the SQLite database at path, applies WAL pragmas, and runs migrations.
 func Open(path string) (*DB, error) {
 	return OpenWithOptions(path, OpenOptions{})

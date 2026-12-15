@@ -184,7 +184,6 @@ func (db *DB) AllFieldMappings() ([]*FieldMapping, error) {
 	return fields, nil
 }
 
-
 // FieldStats holds population statistics for a single field column.
 type FieldStats struct {
 	NonNull int
