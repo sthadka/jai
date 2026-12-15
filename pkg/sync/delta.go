@@ -432,13 +432,11 @@ func (e *Engine) DeltaSync(ctx context.Context, opts DeltaOptions) (*DeltaResult
 	res.Changed = len(targets)
 	res.HighWaterMark = maxUpdated
 
-	// Stage 2: targeted hydration via POST /rest/api/3/issue/bulkfetch.
+	// Stage 2: targeted hydration via POST /rest/api/3/issue/bulkfetch,
+	// streamed and committed in bounded chunks (100 issues/tx) so Go heap
+	// and SQLite WAL stay bounded during large syncs.
+	const deltaBulkFetchChunkSize = 100
 	if len(targets) > 0 {
-		refs := make([]string, len(targets))
-		for i, t := range targets {
-			refs[i] = t.ref
-		}
-
 		fields := opts.Fields
 		if len(fields) == 0 {
 			if opts.SlimFields || (e.cfg != nil && strings.EqualFold(e.cfg.Sync.FieldProjection, "slim")) {
@@ -448,53 +446,76 @@ func (e *Engine) DeltaSync(ctx context.Context, opts DeltaOptions) (*DeltaResult
 			}
 		}
 
-		bulkResp, err := e.client.BulkFetchIssues(ctx, refs, jira.BulkFetchIssuesOptions{
-			Fields: fields,
-		})
-		if err != nil {
-			if !opts.SkipMeta {
-				elapsed := e.now().Sub(start).Seconds()
-				// Watermark safety: do NOT advance HWM on Stage-2 failure.
-				_ = e.db.UpdateSyncMeta(opts.ScopeName, elapsed, res.Probed, 0, err.Error(), "")
-			}
-			return res, fmt.Errorf("hydrating changed issues: %w", err)
-		}
-
 		compiledFM := CompileFieldMap(fieldMap)
-		returnedIDs := make(map[string]struct{}, len(bulkResp.Issues))
-		returnedKeys := make(map[string]struct{}, len(bulkResp.Issues))
-		bundles := make([]*db.IssueBundle, 0, len(bulkResp.Issues))
-		var batchUsers []db.User
-		for _, apiIssue := range bulkResp.Issues {
-			if apiIssue.ID != "" {
-				returnedIDs[string(apiIssue.ID)] = struct{}{}
+		returnedIDs := make(map[string]struct{}, len(targets))
+		returnedKeys := make(map[string]struct{}, len(targets))
+		seenUsers := make(map[string]db.User)
+
+		for startIdx := 0; startIdx < len(targets); startIdx += deltaBulkFetchChunkSize {
+			endIdx := min(startIdx+deltaBulkFetchChunkSize, len(targets))
+			chunk := targets[startIdx:endIdx]
+			refs := make([]string, len(chunk))
+			for i, t := range chunk {
+				refs[i] = t.ref
 			}
-			if apiIssue.Key != "" {
-				returnedKeys[apiIssue.Key] = struct{}{}
-			}
-			b, users, err := DenormalizeBundle(apiIssue, compiledFM)
+
+			bulkResp, err := e.client.BulkFetchIssues(ctx, refs, jira.BulkFetchIssuesOptions{
+				Fields: fields,
+			})
 			if err != nil {
-				continue
+				if !opts.SkipMeta {
+					elapsed := e.now().Sub(start).Seconds()
+					// Watermark safety: do NOT advance HWM on Stage-2 failure.
+					_ = e.db.UpdateSyncMeta(opts.ScopeName, elapsed, res.Probed, 0, err.Error(), "")
+				}
+				return res, fmt.Errorf("hydrating changed issues: %w", err)
 			}
-			batchUsers = append(batchUsers, users...)
-			if b.Issue.Updated > maxUpdated {
-				maxUpdated = b.Issue.Updated
+
+			bundles := make([]*db.IssueBundle, 0, len(bulkResp.Issues))
+			var batchUsers []db.User
+			for _, apiIssue := range bulkResp.Issues {
+				if apiIssue.ID != "" {
+					returnedIDs[string(apiIssue.ID)] = struct{}{}
+				}
+				if apiIssue.Key != "" {
+					returnedKeys[apiIssue.Key] = struct{}{}
+				}
+				b, users, err := DenormalizeBundle(apiIssue, compiledFM)
+				if err != nil {
+					continue
+				}
+				for _, u := range users {
+					if u.AccountID == "" || u.DisplayName == "" {
+						continue
+					}
+					if prev, ok := seenUsers[u.AccountID]; ok && prev.DisplayName == u.DisplayName && (u.Email == "" || prev.Email == u.Email) {
+						continue
+					}
+					if prev, ok := seenUsers[u.AccountID]; ok && u.Email == "" {
+						u.Email = prev.Email
+					}
+					seenUsers[u.AccountID] = u
+					batchUsers = append(batchUsers, u)
+				}
+				if b.Issue.Updated > maxUpdated {
+					maxUpdated = b.Issue.Updated
+				}
+				bundles = append(bundles, b)
 			}
-			bundles = append(bundles, b)
-		}
-		if us, ok := e.db.(db.UserBatchStore); ok && len(batchUsers) > 0 {
-			_ = us.UpsertUsersBatch(ctx, batchUsers)
-		}
-		if len(bundles) > 0 {
-			if err := e.db.UpsertIssueBundleTx(bundles); err != nil {
-				for _, b := range bundles {
-					if berr := e.db.UpsertIssueBundleTx([]*db.IssueBundle{b}); berr == nil {
+			if us, ok := e.db.(db.UserBatchStore); ok && len(batchUsers) > 0 {
+				_ = us.UpsertUsersBatch(ctx, batchUsers)
+			}
+			if len(bundles) > 0 {
+				if err := e.db.UpsertIssueBundleTx(bundles); err != nil {
+					for _, b := range bundles {
+						if berr := e.db.UpsertIssueBundleTx([]*db.IssueBundle{b}); berr == nil {
+							res.SyncedKeys = append(res.SyncedKeys, b.Issue.Key)
+						}
+					}
+				} else {
+					for _, b := range bundles {
 						res.SyncedKeys = append(res.SyncedKeys, b.Issue.Key)
 					}
-				}
-			} else {
-				for _, b := range bundles {
-					res.SyncedKeys = append(res.SyncedKeys, b.Issue.Key)
 				}
 			}
 		}

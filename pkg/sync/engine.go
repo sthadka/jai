@@ -641,8 +641,10 @@ func (e *Engine) syncSource(ctx context.Context, src config.SyncSource, full, re
 		}
 	}()
 
+	seenUsers := make(map[string]db.User)
 	for sp := range pageCh {
 		page, err := sp.issues, sp.err
+
 		if err != nil {
 			// Save cursor so the next --resume can pick up here.
 			if full && lastUpdated != "" {
@@ -680,8 +682,21 @@ func (e *Engine) syncSource(ctx context.Context, src config.SyncSource, full, re
 			if err != nil {
 				continue
 			}
-			pageUsers = append(pageUsers, users...)
+			for _, u := range users {
+				if u.AccountID == "" || u.DisplayName == "" {
+					continue
+				}
+				if prev, ok := seenUsers[u.AccountID]; ok && prev.DisplayName == u.DisplayName && (u.Email == "" || prev.Email == u.Email) {
+					continue
+				}
+				if prev, ok := seenUsers[u.AccountID]; ok && u.Email == "" {
+					u.Email = prev.Email
+				}
+				seenUsers[u.AccountID] = u
+				pageUsers = append(pageUsers, u)
+			}
 			issue := b.Issue
+
 
 			// Track max updated for resume cursor regardless of skip.
 			if issue.Updated > lastUpdated {
