@@ -233,3 +233,133 @@ func TestUpsertIssueBundleTx_PreservesFTSAndAttachmentCount(t *testing.T) {
 		t.Errorf("attachment_count = (%d, %v), want (2, nil)", attCount, err)
 	}
 }
+
+func TestAllFieldMappings_CachesAndInvalidates(t *testing.T) {
+	db := openTestDB(t)
+	if err := db.UpsertFieldMapping(&FieldMapping{
+		JiraID: "customfield_1", JiraName: "Team", Name: "team", Type: "string", IsCustom: true,
+	}); err != nil {
+		t.Fatalf("UpsertFieldMapping: %v", err)
+	}
+
+	first, err := db.AllFieldMappings()
+	if err != nil {
+		t.Fatalf("AllFieldMappings(1): %v", err)
+	}
+	if len(first) == 0 {
+		t.Fatalf("expected non-empty field mappings")
+	}
+	// Mutating the returned slice/struct must not corrupt the cache.
+	first[0].Name = "mutated_name"
+
+	second, err := db.AllFieldMappings()
+	if err != nil {
+		t.Fatalf("AllFieldMappings(2): %v", err)
+	}
+	if second[0].Name == "mutated_name" {
+		t.Fatalf("AllFieldMappings returned aliased cached struct")
+	}
+
+	// Mutating via MarkFieldAsColumn must invalidate the cache.
+	if err := db.MarkFieldAsColumn("customfield_1"); err != nil {
+		t.Fatalf("MarkFieldAsColumn: %v", err)
+	}
+	third, err := db.AllFieldMappings()
+	if err != nil {
+		t.Fatalf("AllFieldMappings(3): %v", err)
+	}
+	var found bool
+	for _, f := range third {
+		if f.JiraID == "customfield_1" {
+			found = true
+			if !f.IsColumn {
+				t.Errorf("expected IsColumn=true after MarkFieldAsColumn")
+			}
+		}
+	}
+	if !found {
+		t.Errorf("customfield_1 missing after invalidation")
+	}
+}
+
+func TestUpsertIssueBundleTx_DiffsChildRowsWithoutChurn(t *testing.T) {
+	db := openTestDB(t)
+	mkBundle := func(links []IssueLink, atts []*Attachment) *IssueBundle {
+		return &IssueBundle{
+			Issue: &Issue{
+				ID: "888", Key: "DIFF-1", Project: "DIFF",
+				Summary: "Diff test", RawJSON: `{"key":"DIFF-1"}`,
+			},
+			Comments: []*Comment{
+				{ID: "c1", IssueKey: "DIFF-1", Author: "Alice", Body: "hello", Created: "2026-01-01T00:00:00Z", Updated: "2026-01-01T00:00:00Z"},
+			},
+			UpdateCommentsText: true,
+			Links:              links,
+			UpdateLinks:        true,
+			Attachments:        atts,
+			UpdateAttachments:  true,
+		}
+	}
+
+	initial := mkBundle(
+		[]IssueLink{
+			{ID: "l1", IssueKey: "DIFF-1", LinkType: "Blocks", Direction: "outward", LinkedKey: "DIFF-2"},
+			{ID: "l2", IssueKey: "DIFF-1", LinkType: "Relates", Direction: "inward", LinkedKey: "DIFF-3"},
+		},
+		[]*Attachment{
+			{ID: 10, IssueKey: "DIFF-1", Filename: "a.txt", Size: 10},
+			{ID: 11, IssueKey: "DIFF-1", Filename: "b.txt", Size: 20},
+		},
+	)
+	if err := db.UpsertIssueBundleTx([]*IssueBundle{initial}); err != nil {
+		t.Fatalf("initial UpsertIssueBundleTx: %v", err)
+	}
+
+	// Capture rowids and synced_at before unchanged re-upsert.
+	var origAttSyncedAt string
+	if err := db.ReadDB().QueryRow(`SELECT synced_at FROM attachments WHERE id = 10`).Scan(&origAttSyncedAt); err != nil {
+		t.Fatalf("read attachment synced_at: %v", err)
+	}
+
+	// Re-upsert identical bundle: unchanged rows must not be deleted/rewritten.
+	if err := db.UpsertIssueBundleTx([]*IssueBundle{initial}); err != nil {
+		t.Fatalf("repeat UpsertIssueBundleTx: %v", err)
+	}
+	var afterAttSyncedAt string
+	if err := db.ReadDB().QueryRow(`SELECT synced_at FROM attachments WHERE id = 10`).Scan(&afterAttSyncedAt); err != nil {
+		t.Fatalf("read attachment synced_at after repeat: %v", err)
+	}
+	if afterAttSyncedAt != origAttSyncedAt {
+		t.Errorf("unchanged attachment was rewritten: synced_at %q -> %q", origAttSyncedAt, afterAttSyncedAt)
+	}
+
+	// Remove l2 and attachment 11, keep l1 and attachment 10.
+	updated := mkBundle(
+		[]IssueLink{
+			{ID: "l1", IssueKey: "DIFF-1", LinkType: "Blocks", Direction: "outward", LinkedKey: "DIFF-2"},
+		},
+		[]*Attachment{
+			{ID: 10, IssueKey: "DIFF-1", Filename: "a.txt", Size: 10},
+		},
+	)
+	if err := db.UpsertIssueBundleTx([]*IssueBundle{updated}); err != nil {
+		t.Fatalf("updated UpsertIssueBundleTx: %v", err)
+	}
+	var linkCnt, attCnt int
+	_ = db.ReadDB().QueryRow(`SELECT COUNT(*) FROM issue_links WHERE issue_key = 'DIFF-1'`).Scan(&linkCnt)
+	_ = db.ReadDB().QueryRow(`SELECT COUNT(*) FROM attachments WHERE issue_key = 'DIFF-1'`).Scan(&attCnt)
+	if linkCnt != 1 || attCnt != 1 {
+		t.Errorf("after removal: links=%d, attachments=%d; want 1, 1", linkCnt, attCnt)
+	}
+}
+
+func TestSchemaV29_TimeRangeIndexesExist(t *testing.T) {
+	db := openTestDB(t)
+	for _, idx := range []string{"idx_comments_created_id", "idx_changelog_changed_at_id"} {
+		var name string
+		err := db.ReadDB().QueryRow(`SELECT name FROM sqlite_master WHERE type = 'index' AND name = ?`, idx).Scan(&name)
+		if err != nil || name != idx {
+			t.Errorf("expected index %q to exist, got (%q, %v)", idx, name, err)
+		}
+	}
+}
