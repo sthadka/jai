@@ -203,7 +203,29 @@ const upsertIssueBlobSQL = `
 	VALUES (?, NULLIF(?, ''), NULLIF(?, ''))
 	ON CONFLICT(issue_key) DO UPDATE SET
 		raw_json      = COALESCE(NULLIF(excluded.raw_json, ''), issue_blobs.raw_json),
-		comments_text = COALESCE(NULLIF(excluded.comments_text, ''), issue_blobs.comments_text)`
+		comments_text = COALESCE(NULLIF(excluded.comments_text, ''), issue_blobs.comments_text)
+	WHERE (excluded.raw_json IS NOT NULL AND issue_blobs.raw_json IS NOT excluded.raw_json)
+	   OR (excluded.comments_text IS NOT NULL AND issue_blobs.comments_text IS NOT excluded.comments_text)`
+
+const upsertAttachmentSQL = `
+	INSERT INTO attachments (id, issue_key, filename, size, mime_type, author, created, url, synced_at)
+	VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+	ON CONFLICT(id) DO UPDATE SET
+		issue_key = excluded.issue_key,
+		filename  = excluded.filename,
+		size      = excluded.size,
+		mime_type = excluded.mime_type,
+		author    = excluded.author,
+		created   = excluded.created,
+		url       = excluded.url,
+		synced_at = excluded.synced_at
+	WHERE attachments.issue_key IS NOT excluded.issue_key
+	   OR attachments.filename IS NOT excluded.filename
+	   OR attachments.size IS NOT excluded.size
+	   OR attachments.mime_type IS NOT excluded.mime_type
+	   OR attachments.author IS NOT excluded.author
+	   OR attachments.created IS NOT excluded.created
+	   OR attachments.url IS NOT excluded.url`
 
 // UpsertIssue inserts a new issue row or updates an existing one, storing
 // raw_json and comments_text in the companion issue_blobs table atomically.
@@ -300,12 +322,12 @@ func (db *DB) UpsertIssueBundleTx(bundles []*IssueBundle) error {
 	}
 
 	issueStmts := make(map[string]*sql.Stmt, 4)
-	var blobStmt, commentStmt, commentsTextStmt, delLinksStmt, insLinkStmt, delAttStmt, insAttStmt *sql.Stmt
+	var blobStmt, commentStmt, commentsTextStmt, delLinkByIDStmt, insLinkStmt, delAttByIDStmt, insAttStmt *sql.Stmt
 	closeAll := func() {
 		for _, s := range issueStmts {
 			_ = s.Close()
 		}
-		for _, s := range []*sql.Stmt{blobStmt, commentStmt, commentsTextStmt, delLinksStmt, insLinkStmt, delAttStmt, insAttStmt} {
+		for _, s := range []*sql.Stmt{blobStmt, commentStmt, commentsTextStmt, delLinkByIDStmt, insLinkStmt, delAttByIDStmt, insAttStmt} {
 			if s != nil {
 				_ = s.Close()
 			}
@@ -315,6 +337,85 @@ func (db *DB) UpsertIssueBundleTx(bundles []*IssueBundle) error {
 		closeAll()
 		_ = tx.Rollback()
 		return err
+	}
+
+	// Pre-fetch existing link and attachment IDs in chunks of 200 so we only
+	// delete removed child rows instead of unconditionally wiping and re-inserting.
+	var linkKeys, attKeys []string
+	for _, b := range bundles {
+		if b == nil || b.Issue == nil {
+			continue
+		}
+		if b.UpdateLinks {
+			linkKeys = append(linkKeys, b.Issue.Key)
+		}
+		if b.UpdateAttachments {
+			attKeys = append(attKeys, b.Issue.Key)
+		}
+	}
+	existingLinkIDs := make(map[string]map[string]struct{}, len(linkKeys))
+	for i := 0; i < len(linkKeys); i += 200 {
+		chunk := linkKeys[i:min(i+200, len(linkKeys))]
+		ph := make([]string, len(chunk))
+		args := make([]any, len(chunk))
+		for j, k := range chunk {
+			ph[j] = "?"
+			args[j] = k
+		}
+		rows, qerr := tx.Query(`SELECT issue_key, id FROM issue_links WHERE issue_key IN (`+strings.Join(ph, ",")+`)`, args...)
+		if qerr != nil {
+			return fail(fmt.Errorf("querying existing issue_links: %w", qerr))
+		}
+		for rows.Next() {
+			var k, id string
+			if serr := rows.Scan(&k, &id); serr != nil {
+				rows.Close()
+				return fail(serr)
+			}
+			m := existingLinkIDs[k]
+			if m == nil {
+				m = make(map[string]struct{})
+				existingLinkIDs[k] = m
+			}
+			m[id] = struct{}{}
+		}
+		rows.Close()
+		if rerr := rows.Err(); rerr != nil {
+			return fail(rerr)
+		}
+	}
+	existingAttIDs := make(map[string]map[int]struct{}, len(attKeys))
+	for i := 0; i < len(attKeys); i += 200 {
+		chunk := attKeys[i:min(i+200, len(attKeys))]
+		ph := make([]string, len(chunk))
+		args := make([]any, len(chunk))
+		for j, k := range chunk {
+			ph[j] = "?"
+			args[j] = k
+		}
+		rows, qerr := tx.Query(`SELECT issue_key, id FROM attachments WHERE issue_key IN (`+strings.Join(ph, ",")+`)`, args...)
+		if qerr != nil {
+			return fail(fmt.Errorf("querying existing attachments: %w", qerr))
+		}
+		for rows.Next() {
+			var k string
+			var id int
+			if serr := rows.Scan(&k, &id); serr != nil {
+				rows.Close()
+				return fail(serr)
+			}
+			m := existingAttIDs[k]
+			if m == nil {
+				m = make(map[int]struct{})
+				existingAttIDs[k] = m
+			}
+			m[id] = struct{}{}
+		}
+
+		rows.Close()
+		if rerr := rows.Err(); rerr != nil {
+			return fail(rerr)
+		}
 	}
 
 	nowRFC3339 := time.Now().UTC().Format(time.RFC3339)
@@ -383,7 +484,8 @@ func (db *DB) UpsertIssueBundleTx(bundles []*IssueBundle) error {
 				commentsTextStmt, err = tx.Prepare(`
 					INSERT INTO issue_blobs (issue_key, comments_text)
 					VALUES (?, (SELECT GROUP_CONCAT(body, ' ') FROM comments WHERE issue_key = ?))
-					ON CONFLICT(issue_key) DO UPDATE SET comments_text = excluded.comments_text`)
+					ON CONFLICT(issue_key) DO UPDATE SET comments_text = excluded.comments_text
+					WHERE issue_blobs.comments_text IS NOT excluded.comments_text`)
 				if err != nil {
 					return fail(err)
 				}
@@ -393,15 +495,7 @@ func (db *DB) UpsertIssueBundleTx(bundles []*IssueBundle) error {
 			}
 		}
 		if b.UpdateLinks {
-			if delLinksStmt == nil {
-				delLinksStmt, err = tx.Prepare(`DELETE FROM issue_links WHERE issue_key = ?`)
-				if err != nil {
-					return fail(err)
-				}
-			}
-			if _, err := delLinksStmt.Exec(key); err != nil {
-				return fail(fmt.Errorf("deleting links for %s: %w", key, err))
-			}
+			existing := existingLinkIDs[key]
 			if len(b.Links) > 0 {
 				if insLinkStmt == nil {
 					insLinkStmt, err = tx.Prepare(upsertIssueLinkSQL)
@@ -410,35 +504,52 @@ func (db *DB) UpsertIssueBundleTx(bundles []*IssueBundle) error {
 					}
 				}
 				for _, l := range b.Links {
+					delete(existing, l.ID)
 					if _, err := insLinkStmt.Exec(l.ID, l.IssueKey, l.LinkType, l.Direction, l.LinkedKey, l.LinkedSummary, l.LinkedStatus, l.LinkedProject); err != nil {
 						return fail(fmt.Errorf("inserting link for %s: %w", key, err))
 					}
 				}
 			}
-		}
-		if b.UpdateAttachments {
-			if delAttStmt == nil {
-				delAttStmt, err = tx.Prepare(`DELETE FROM attachments WHERE issue_key = ?`)
-				if err != nil {
-					return fail(err)
+			if len(existing) > 0 {
+				if delLinkByIDStmt == nil {
+					delLinkByIDStmt, err = tx.Prepare(`DELETE FROM issue_links WHERE issue_key = ? AND id = ?`)
+					if err != nil {
+						return fail(err)
+					}
+				}
+				for staleID := range existing {
+					if _, err := delLinkByIDStmt.Exec(key, staleID); err != nil {
+						return fail(fmt.Errorf("deleting removed link %s for %s: %w", staleID, key, err))
+					}
 				}
 			}
-			if _, err := delAttStmt.Exec(key); err != nil {
-				return fail(fmt.Errorf("deleting attachments for %s: %w", key, err))
-			}
+		}
+		if b.UpdateAttachments {
+			existing := existingAttIDs[key]
 			if len(b.Attachments) > 0 {
 				if insAttStmt == nil {
-					insAttStmt, err = tx.Prepare(
-						`INSERT INTO attachments (id, issue_key, filename, size, mime_type, author, created, url, synced_at)
-						 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-					)
+					insAttStmt, err = tx.Prepare(upsertAttachmentSQL)
 					if err != nil {
 						return fail(err)
 					}
 				}
 				for _, a := range b.Attachments {
+					delete(existing, a.ID)
 					if _, err := insAttStmt.Exec(a.ID, a.IssueKey, a.Filename, a.Size, a.MimeType, a.Author, a.Created, a.URL, nowRFC3339); err != nil {
 						return fail(fmt.Errorf("inserting attachment %d for %s: %w", a.ID, key, err))
+					}
+				}
+			}
+			if len(existing) > 0 {
+				if delAttByIDStmt == nil {
+					delAttByIDStmt, err = tx.Prepare(`DELETE FROM attachments WHERE issue_key = ? AND id = ?`)
+					if err != nil {
+						return fail(err)
+					}
+				}
+				for staleID := range existing {
+					if _, err := delAttByIDStmt.Exec(key, staleID); err != nil {
+						return fail(fmt.Errorf("deleting removed attachment %d for %s: %w", staleID, key, err))
 					}
 				}
 			}
@@ -1012,7 +1123,15 @@ const upsertIssueLinkSQL = `INSERT INTO issue_links (id, issue_key, link_type, d
 		linked_key     = excluded.linked_key,
 		linked_summary = excluded.linked_summary,
 		linked_status  = excluded.linked_status,
-		linked_project = excluded.linked_project`
+		linked_project = excluded.linked_project
+	WHERE issue_links.issue_key IS NOT excluded.issue_key
+	   OR issue_links.link_type IS NOT excluded.link_type
+	   OR issue_links.direction IS NOT excluded.direction
+	   OR issue_links.linked_key IS NOT excluded.linked_key
+	   OR issue_links.linked_summary IS NOT excluded.linked_summary
+	   OR issue_links.linked_status IS NOT excluded.linked_status
+	   OR issue_links.linked_project IS NOT excluded.linked_project`
+
 
 // UpsertIssueLinksTx replaces all link rows for an issue within an existing transaction.
 func UpsertIssueLinksTx(tx *sql.Tx, issueKey string, links []IssueLink) error {

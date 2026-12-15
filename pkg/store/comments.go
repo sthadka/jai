@@ -14,7 +14,13 @@ const upsertCommentSQL = `INSERT INTO comments (id, issue_key, author, author_em
 		author_email = excluded.author_email,
 		body         = excluded.body,
 		created      = excluded.created,
-		updated      = excluded.updated`
+		updated      = excluded.updated
+	WHERE comments.issue_key IS NOT excluded.issue_key
+	   OR comments.author IS NOT excluded.author
+	   OR comments.author_email IS NOT excluded.author_email
+	   OR comments.body IS NOT excluded.body
+	   OR comments.created IS NOT excluded.created
+	   OR comments.updated IS NOT excluded.updated`
 
 // Comment represents a row from the comments table.
 type Comment struct {
@@ -112,9 +118,11 @@ func (db *DB) UpdateIssueCommentsText(issueKey string) error {
 	if _, err := tx.Exec(`
 		INSERT INTO issue_blobs (issue_key, comments_text)
 		VALUES (?, (SELECT GROUP_CONCAT(body, ' ') FROM comments WHERE issue_key = ?))
-		ON CONFLICT(issue_key) DO UPDATE SET comments_text = excluded.comments_text`,
+		ON CONFLICT(issue_key) DO UPDATE SET comments_text = excluded.comments_text
+		WHERE issue_blobs.comments_text IS NOT excluded.comments_text`,
 		issueKey, issueKey,
 	); err != nil {
+
 		return err
 	}
 	if _, err := tx.Exec(
