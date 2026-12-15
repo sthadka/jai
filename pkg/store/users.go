@@ -29,13 +29,36 @@ const upsertUserSQL = `
 	ON CONFLICT(account_id) DO UPDATE SET
 		display_name = excluded.display_name,
 		email        = COALESCE(NULLIF(excluded.email, ''), users.email),
-		updated_at   = excluded.updated_at`
+		updated_at   = excluded.updated_at
+	WHERE users.display_name IS NOT excluded.display_name
+	   OR (excluded.email <> '' AND users.email IS NOT excluded.email)`
 
-// UpsertUsersBatch upserts all given users in a single SQLite transaction.
+// UpsertUsersBatch deduplicates users by account_id and upserts them in a
+// single SQLite transaction.
 func (db *DB) UpsertUsersBatch(ctx context.Context, users []User) error {
 	if len(users) == 0 {
 		return nil
 	}
+	dedup := make(map[string]User, len(users))
+	order := make([]string, 0, len(users))
+	for _, u := range users {
+		if u.AccountID == "" || u.DisplayName == "" {
+			continue
+		}
+		if prev, ok := dedup[u.AccountID]; ok {
+			if u.Email == "" && prev.Email != "" {
+				u.Email = prev.Email
+			}
+			dedup[u.AccountID] = u
+			continue
+		}
+		dedup[u.AccountID] = u
+		order = append(order, u.AccountID)
+	}
+	if len(order) == 0 {
+		return nil
+	}
+
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin users batch tx: %w", err)
@@ -49,16 +72,15 @@ func (db *DB) UpsertUsersBatch(ctx context.Context, users []User) error {
 	defer stmt.Close()
 
 	now := time.Now().UTC().Format(time.RFC3339)
-	for _, u := range users {
-		if u.AccountID == "" || u.DisplayName == "" {
-			continue
-		}
+	for _, id := range order {
+		u := dedup[id]
 		if _, err := stmt.ExecContext(ctx, u.AccountID, u.DisplayName, u.Email, now); err != nil {
 			return fmt.Errorf("upsert user %s: %w", u.AccountID, err)
 		}
 	}
 	return tx.Commit()
 }
+
 
 // GetUserDisplayName resolves a Jira account_id to its cached display name.
 func (db *DB) GetUserDisplayName(accountID string) (string, bool, error) {
