@@ -1,5 +1,21 @@
 # Changelog
 
+## [8.1.0](https://github.com/sthadka/jai/compare/v8.0.0...v8.1.0) (2026-12-15)
+
+
+### Features
+
+* **store:** add UpdateSyncMetaBatch for transactional sync_metadata updates ([ae4c5fd](https://github.com/sthadka/jai/commit/ae4c5fdfee01b9d36dd8c28c4f0fe30b1b8e31ba))
+
+
+### Performance
+
+* **store:** add schema v29 time-range indexes on comments and changelog ([67369bc](https://github.com/sthadka/jai/commit/67369bc714f330badda22654f9ea1497b43357ec))
+* **store:** cache field_map in memory and invalidate on mutations ([5c58607](https://github.com/sthadka/jai/commit/5c586073ad3b28fa6ad767e64977805d0445c04e))
+* **store:** deduplicate UpsertUsersBatch and guard no-op user updates ([0f17f04](https://github.com/sthadka/jai/commit/0f17f046c50678f376e831b14a63a33b7d9b7774))
+* **store:** diff child rows in UpsertIssueBundleTx and guard no-op upserts ([c99d54f](https://github.com/sthadka/jai/commit/c99d54fd9b87906dcaab31f979ffd9a82ded47f1))
+* **sync:** deduplicate users per sync pass and chunk delta bulkfetch ([bea87b7](https://github.com/sthadka/jai/commit/bea87b7cd37ecb98494a80dbdc37d8e843fabb29))
+
 ## [8.0.0](https://github.com/sthadka/jai/compare/v7.1.0...v8.0.0) (2026-12-10)
 
 
