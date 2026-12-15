@@ -697,7 +697,6 @@ func (e *Engine) syncSource(ctx context.Context, src config.SyncSource, full, re
 			}
 			issue := b.Issue
 
-
 			// Track max updated for resume cursor regardless of skip.
 			if issue.Updated > lastUpdated {
 				lastUpdated = issue.Updated

@@ -1132,7 +1132,6 @@ const upsertIssueLinkSQL = `INSERT INTO issue_links (id, issue_key, link_type, d
 	   OR issue_links.linked_status IS NOT excluded.linked_status
 	   OR issue_links.linked_project IS NOT excluded.linked_project`
 
-
 // UpsertIssueLinksTx replaces all link rows for an issue within an existing transaction.
 func UpsertIssueLinksTx(tx *sql.Tx, issueKey string, links []IssueLink) error {
 	if _, err := tx.Exec(`DELETE FROM issue_links WHERE issue_key = ?`, issueKey); err != nil {
