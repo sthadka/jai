@@ -2,6 +2,7 @@ package store
 
 import (
 	"database/sql"
+	"fmt"
 	"strings"
 	"time"
 )
@@ -50,23 +51,67 @@ func (db *DB) UpdateSyncMeta(project string, duration float64, total, synced int
 	if hwm != "" {
 		hwmVal = hwm
 	}
-	_, err := db.Exec(`
-		INSERT INTO sync_metadata (project, last_sync_time, issues_total, issues_synced, last_sync_duration, last_sync_error, last_issue_updated)
-		VALUES (?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(project) DO UPDATE SET
-			last_sync_time = excluded.last_sync_time,
-			issues_total = excluded.issues_total,
-			issues_synced = excluded.issues_synced,
-			last_sync_duration = excluded.last_sync_duration,
-			last_sync_error = excluded.last_sync_error,
-			last_issue_updated = CASE
-				WHEN excluded.last_issue_updated IS NULL THEN last_issue_updated
-				WHEN last_issue_updated IS NULL THEN excluded.last_issue_updated
-				ELSE max(last_issue_updated, excluded.last_issue_updated)
-			END`,
-		project, now, total, synced, duration, errVal, hwmVal,
-	)
+	_, err := db.Exec(upsertSyncMetaSQL, project, now, total, synced, duration, errVal, hwmVal)
 	return err
+}
+
+const upsertSyncMetaSQL = `
+	INSERT INTO sync_metadata (project, last_sync_time, issues_total, issues_synced, last_sync_duration, last_sync_error, last_issue_updated)
+	VALUES (?, ?, ?, ?, ?, ?, ?)
+	ON CONFLICT(project) DO UPDATE SET
+		last_sync_time = excluded.last_sync_time,
+		issues_total = excluded.issues_total,
+		issues_synced = excluded.issues_synced,
+		last_sync_duration = excluded.last_sync_duration,
+		last_sync_error = excluded.last_sync_error,
+		last_issue_updated = CASE
+			WHEN excluded.last_issue_updated IS NULL THEN last_issue_updated
+			WHEN last_issue_updated IS NULL THEN excluded.last_issue_updated
+			ELSE max(last_issue_updated, excluded.last_issue_updated)
+		END`
+
+// SyncMetaUpdate holds parameters for a single project row in UpdateSyncMetaBatch.
+type SyncMetaUpdate struct {
+	Project  string
+	Duration float64
+	Total    int
+	Synced   int
+	SyncErr  string
+	HWM      string
+}
+
+// UpdateSyncMetaBatch upserts multiple sync_metadata rows in a single transaction.
+func (db *DB) UpdateSyncMetaBatch(updates []SyncMetaUpdate) error {
+	if len(updates) == 0 {
+		return nil
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		return fmt.Errorf("begin sync_metadata batch tx: %w", err)
+	}
+	defer tx.Rollback()
+
+	stmt, err := tx.Prepare(upsertSyncMetaSQL)
+	if err != nil {
+		return fmt.Errorf("prepare sync_metadata batch stmt: %w", err)
+	}
+	defer stmt.Close()
+
+	now := time.Now().UTC().Format(time.RFC3339)
+	for _, u := range updates {
+		var errVal interface{}
+		if u.SyncErr != "" {
+			errVal = u.SyncErr
+		}
+		var hwmVal interface{}
+		if u.HWM != "" {
+			hwmVal = u.HWM
+		}
+		if _, err := stmt.Exec(u.Project, now, u.Total, u.Synced, u.Duration, errVal, hwmVal); err != nil {
+			return fmt.Errorf("upsert sync_metadata %s: %w", u.Project, err)
+		}
+	}
+	return tx.Commit()
 }
 
 // UpdateFullSyncMeta records the last full sync time.
