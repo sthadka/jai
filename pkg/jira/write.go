@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 )
 
 // CreateIssueResponse is the response from POST /rest/api/3/issue.
@@ -141,6 +142,113 @@ func (c *Client) CreateRemoteLink(ctx context.Context, issueKey, url, title stri
 		},
 	}
 	return c.post(ctx, fmt.Sprintf("/rest/api/3/issue/%s/remotelink", issueKey), payload)
+}
+
+// MoveIssuesToBoardMaxIssues is Jira Cloud's hard per-request cap for
+// POST /rest/agile/1.0/board/{boardId}/issue.
+const MoveIssuesToBoardMaxIssues = 50
+
+// MoveIssuesToBoardRequest is the payload for POST /rest/agile/1.0/board/{boardId}/issue.
+type MoveIssuesToBoardRequest struct {
+	Issues            []string `json:"issues"`
+	RankBeforeIssue   string   `json:"rankBeforeIssue,omitempty"`
+	RankAfterIssue    string   `json:"rankAfterIssue,omitempty"`
+	RankCustomFieldID int64    `json:"rankCustomFieldId,omitempty"`
+}
+
+// BoardMoveEntry is one per-issue status row from an HTTP 207 Multi-Status
+// response to POST /rest/agile/1.0/board/{boardId}/issue.
+type BoardMoveEntry struct {
+	IssueID  FlexID   `json:"issueId,omitempty"`
+	IssueKey string   `json:"issueKey,omitempty"`
+	Status   int      `json:"status"`
+	Errors   []string `json:"errors,omitempty"`
+}
+
+// MoveIssuesPartialError is returned when POST /rest/agile/1.0/board/{boardId}/issue
+// responds with HTTP 207 Multi-Status containing at least one failed issue entry.
+type MoveIssuesPartialError struct {
+	BoardID int
+	Entries []BoardMoveEntry
+}
+
+func (e *MoveIssuesPartialError) Error() string {
+	var parts []string
+	for _, entry := range e.Entries {
+		if entry.Status < 200 || entry.Status >= 300 || len(entry.Errors) > 0 {
+			key := entry.IssueKey
+			if key == "" {
+				key = string(entry.IssueID)
+			}
+			msg := fmt.Sprintf("%s (HTTP %d)", key, entry.Status)
+			if len(entry.Errors) > 0 {
+				msg += ": " + strings.Join(entry.Errors, "; ")
+			}
+			parts = append(parts, msg)
+		}
+	}
+	return fmt.Sprintf("jira POST /rest/agile/1.0/board/%d/issue partial failure: %s", e.BoardID, strings.Join(parts, ", "))
+}
+
+// BoardWriteClient is an optional capability interface implemented by *Client
+// for Agile board write operations without altering the core JiraClient interface.
+type BoardWriteClient interface {
+	MoveIssuesToBoard(ctx context.Context, boardID int, req MoveIssuesToBoardRequest) error
+}
+
+var _ BoardWriteClient = (*Client)(nil)
+
+// MoveIssuesToBoard moves up to 50 issues onto a board (for example, promoting
+// issues from a Kanban backlog onto the board) via POST /rest/agile/1.0/board/{boardId}/issue.
+func (c *Client) MoveIssuesToBoard(ctx context.Context, boardID int, req MoveIssuesToBoardRequest) error {
+	if len(req.Issues) == 0 {
+		return fmt.Errorf("move issues to board %d: at least one issue key is required", boardID)
+	}
+	if len(req.Issues) > MoveIssuesToBoardMaxIssues {
+		return fmt.Errorf("move issues to board %d: at most %d issues allowed per request, got %d", boardID, MoveIssuesToBoardMaxIssues, len(req.Issues))
+	}
+
+	path := fmt.Sprintf("/rest/agile/1.0/board/%d/issue", boardID)
+	data, err := json.Marshal(req)
+	if err != nil {
+		return err
+	}
+	resp, err := c.doRequest(ctx, http.MethodPost, path, data)
+	if err != nil {
+		return err
+	}
+	defer drainAndClose(resp.Body)
+
+	if resp.StatusCode == http.StatusMultiStatus {
+		b, err := io.ReadAll(resp.Body)
+		if err != nil {
+			return fmt.Errorf("reading 207 response from %s: %w", path, err)
+		}
+		var multi struct {
+			Entries []BoardMoveEntry `json:"entries"`
+		}
+		if err := json.Unmarshal(b, &multi); err != nil {
+			return fmt.Errorf("decoding 207 response from %s: %w", path, err)
+		}
+		for _, entry := range multi.Entries {
+			if entry.Status < 200 || entry.Status >= 300 || len(entry.Errors) > 0 {
+				return &MoveIssuesPartialError{
+					BoardID: boardID,
+					Entries: multi.Entries,
+				}
+			}
+		}
+		return nil
+	}
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		b, _ := io.ReadAll(resp.Body)
+		if authErr := authError(resp.StatusCode, b); authErr != nil {
+			return authErr
+		}
+		return &APIError{StatusCode: resp.StatusCode, Method: http.MethodPost, Path: path, Body: string(b)}
+	}
+	return nil
 }
 
 func (c *Client) del(ctx context.Context, path string) error {
