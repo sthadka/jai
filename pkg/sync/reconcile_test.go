@@ -3,10 +3,13 @@ package sync
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -711,4 +714,309 @@ func TestReconcileScoped_CadenceSkipsByKey(t *testing.T) {
 	if skipped != 1 {
 		t.Errorf("expected 1 cadence-skipped Done event, got %d", skipped)
 	}
+}
+
+func TestAppendJQLClause_PreservesOrderBy(t *testing.T) {
+	tests := []struct {
+		name   string
+		base   string
+		clause string
+		want   string
+	}{
+		{
+			name:   "trailing ORDER BY stays outside parens",
+			base:   `project = ENG ORDER BY Rank ASC`,
+			clause: `fixVersion is EMPTY`,
+			want:   `(project = ENG) AND (fixVersion is EMPTY) ORDER BY Rank ASC`,
+		},
+		{
+			name:   "order by inside quotes is ignored",
+			base:   `summary ~ "order by date" ORDER BY updated DESC`,
+			clause: `statusCategory != Done`,
+			want:   `(summary ~ "order by date") AND (statusCategory != Done) ORDER BY updated DESC`,
+		},
+		{
+			name:   "order by only base JQL",
+			base:   `ORDER BY Rank ASC`,
+			clause: `status != Done`,
+			want:   `(status != Done) ORDER BY Rank ASC`,
+		},
+		{
+			name:   "no order by",
+			base:   `project = ENG`,
+			clause: `statusCategory != Done`,
+			want:   `(project = ENG) AND (statusCategory != Done)`,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := appendJQLClause(tc.base, tc.clause); got != tc.want {
+				t.Errorf("appendJQLClause(%q, %q) = %q, want %q", tc.base, tc.clause, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestReconcileBoard_KanbanSubQueryAndOrderBy(t *testing.T) {
+	var scanJQL string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/rest/agile/1.0/board/15/configuration":
+			_ = json.NewEncoder(w).Encode(jira.BoardConfiguration{
+				ID:       15,
+				Type:     "kanban",
+				Filter:   jira.BoardFilterRef{ID: "200"},
+				SubQuery: &jira.BoardSubQuery{Query: "fixVersion in unreleasedVersions() OR fixVersion is EMPTY"},
+			})
+		case "/rest/api/3/filter/200":
+			_ = json.NewEncoder(w).Encode(jira.Filter{
+				ID:  "200",
+				JQL: `project = "TEST" ORDER BY Rank ASC`,
+			})
+		case "/rest/api/3/search/jql":
+			var body struct {
+				JQL string `json:"jql"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			scanJQL = body.JQL
+			_ = json.NewEncoder(w).Encode(jira.SearchResponse{})
+		default:
+			t.Errorf("unexpected path %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	database, err := db.Open(filepath.Join(t.TempDir(), "kanban.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer database.Close()
+	registerRankColumn(t, database)
+
+	cfg := &config.Config{}
+	cfg.Sync.ReconcileScope = `statusCategory != Done`
+	e := New(database, jira.New(srv.URL, "t@t.com", "tok", 100), cfg)
+
+	ch, err := e.ReconcileBoard(context.Background(), 15, "0", []string{"rank"})
+	if err != nil {
+		t.Fatalf("ReconcileBoard: %v", err)
+	}
+	for p := range ch {
+		if p.Err != nil {
+			t.Fatalf("progress err: %v", p.Err)
+		}
+	}
+
+	want := `((project = "TEST") AND (fixVersion in unreleasedVersions() OR fixVersion is EMPTY)) AND (statusCategory != Done) ORDER BY Rank ASC`
+	if scanJQL != want {
+		t.Errorf("scanJQL = %q, want %q", scanJQL, want)
+	}
+}
+
+func TestReconcileBoard_Filter403FallbackAnd401NoFallback(t *testing.T) {
+	t.Run("403 on filter falls back to Software 1.0 board endpoint and captures board_issues", func(t *testing.T) {
+		const newRank = "1|fresh:"
+		var boardEndpointCalls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/rest/agile/1.0/board/7/configuration":
+				_ = json.NewEncoder(w).Encode(jira.BoardConfiguration{
+					ID:     7,
+					Filter: jira.BoardFilterRef{ID: "100"},
+				})
+			case "/rest/api/3/filter/100":
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte(`{"errorMessages":["filter private"]}`))
+			case "/rest/software/1.0/board/7/issue":
+				boardEndpointCalls.Add(1)
+				f1, _ := json.Marshal(map[string]any{"summary": "one", "customfield_10019": newRank})
+				f2, _ := json.Marshal(map[string]any{"summary": "two", "customfield_10019": "1|same:"})
+				_ = json.NewEncoder(w).Encode(jira.SoftwareIssuePage{
+					IsLast: true,
+					Issues: []*jira.Issue{
+						{ID: "1001", Key: "TEST-1", Fields: f1},
+						{ID: "1002", Key: "TEST-2", Fields: f2},
+					},
+				})
+			case "/rest/api/3/issue/bulkfetch":
+				f1, _ := json.Marshal(map[string]any{"summary": "one", "customfield_10019": newRank})
+				_ = json.NewEncoder(w).Encode(jira.BulkFetchIssuesResult{
+					Issues: []*jira.Issue{{ID: "1001", Key: "TEST-1", Fields: f1}},
+				})
+			case "/rest/api/3/changelog/bulkfetch":
+				_ = json.NewEncoder(w).Encode(jira.BulkChangelogResponse{})
+			default:
+				t.Errorf("unexpected request %s", r.URL.Path)
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+
+		database, err := db.Open(filepath.Join(t.TempDir(), "fallback.db"))
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer database.Close()
+		seedRankIssue(t, database, "TEST-1", "1|old:")
+		seedRankIssue(t, database, "TEST-2", "1|same:")
+
+		e := New(database, jira.New(srv.URL, "t@t.com", "tok", 100), &config.Config{})
+		ch, err := e.ReconcileBoard(context.Background(), 7, "0", []string{"rank"})
+		if err != nil {
+			t.Fatalf("ReconcileBoard: %v", err)
+		}
+		for p := range ch {
+			if p.Err != nil {
+				t.Fatalf("reconcile err: %v", p.Err)
+			}
+		}
+
+		if boardEndpointCalls.Load() != 1 {
+			t.Errorf("board endpoint calls = %d, want 1", boardEndpointCalls.Load())
+		}
+		var gotRank string
+		if err := database.QueryRow(`SELECT rank FROM issues WHERE key = 'TEST-1'`).Scan(&gotRank); err != nil {
+			t.Fatalf("query rank: %v", err)
+		}
+		if gotRank != newRank {
+			t.Errorf("TEST-1 rank = %q, want %q", gotRank, newRank)
+		}
+		members, err := database.ListBoardMembership(context.Background(), 7, false)
+		if err != nil {
+			t.Fatalf("ListBoardMembership: %v", err)
+		}
+		if !reflect.DeepEqual(members, []string{"TEST-1", "TEST-2"}) {
+			t.Errorf("board_issues = %v, want [TEST-1 TEST-2]", members)
+		}
+		if ts, _ := database.GetLastReconcile(BoardReconcileKey(7)); ts == "" {
+			t.Error("expected last_reconcile stamped under board:7")
+		}
+	})
+
+	t.Run("401 on filter does NOT fall back to board endpoint", func(t *testing.T) {
+		var boardEndpointCalls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/rest/agile/1.0/board/7/configuration":
+				_ = json.NewEncoder(w).Encode(jira.BoardConfiguration{
+					ID:     7,
+					Filter: jira.BoardFilterRef{ID: "100"},
+				})
+			case "/rest/api/3/filter/100":
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte(`{"errorMessages":["unauthorized"]}`))
+			case "/rest/software/1.0/board/7/issue":
+				boardEndpointCalls.Add(1)
+				_ = json.NewEncoder(w).Encode(jira.SoftwareIssuePage{IsLast: true})
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+
+		database, err := db.Open(filepath.Join(t.TempDir(), "auth401.db"))
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer database.Close()
+		registerRankColumn(t, database)
+
+		e := New(database, jira.New(srv.URL, "t@t.com", "tok", 100), &config.Config{})
+		_, err = e.ReconcileBoard(context.Background(), 7, "0", []string{"rank"})
+		var authErr *jira.AuthError
+		if !errors.As(err, &authErr) || authErr.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("err = %v, want *jira.AuthError(401)", err)
+		}
+		if boardEndpointCalls.Load() != 0 {
+			t.Errorf("boardEndpointCalls = %d, want 0 (401 must not fall back)", boardEndpointCalls.Load())
+		}
+	})
+
+	t.Run("UseBoardEndpoint preserves board_issues and cadence on mid-stream error", func(t *testing.T) {
+		var failPage2 atomic.Bool
+		failPage2.Store(true)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/rest/software/1.0/board/9/issue" {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			if r.URL.Query().Get("nextPageToken") == "" {
+				f, _ := json.Marshal(map[string]any{"customfield_10019": "1|same:"})
+				_ = json.NewEncoder(w).Encode(jira.SoftwareIssuePage{
+					NextPageToken: "p2",
+					IsLast:        false,
+					Issues:        []*jira.Issue{{ID: "1", Key: "TEST-1", Fields: f}},
+				})
+				return
+			}
+			if failPage2.Load() {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"errorMessages":["page 2 failed"]}`))
+				return
+			}
+			f, _ := json.Marshal(map[string]any{"customfield_10019": "1|same:"})
+			_ = json.NewEncoder(w).Encode(jira.SoftwareIssuePage{
+				IsLast: true,
+				Issues: []*jira.Issue{{ID: "2", Key: "TEST-2", Fields: f}},
+			})
+		}))
+		defer srv.Close()
+
+		database, err := db.Open(filepath.Join(t.TempDir(), "midstream.db"))
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer database.Close()
+		seedRankIssue(t, database, "TEST-1", "1|same:")
+		seedRankIssue(t, database, "TEST-2", "1|same:")
+		if err := database.ReplaceBoardMembership(context.Background(), 9, false, []string{"OLD-1"}); err != nil {
+			t.Fatalf("seed membership: %v", err)
+		}
+
+		e := New(database, jira.New(srv.URL, "t@t.com", "tok", 100), &config.Config{})
+		ch, err := e.ReconcileBoardWithOptions(context.Background(), 9, "0", []string{"rank"}, ReconcileBoardOptions{
+			UseBoardEndpoint: true,
+		})
+		if err != nil {
+			t.Fatalf("ReconcileBoardWithOptions: %v", err)
+		}
+		var sawErr error
+		for p := range ch {
+			if p.Err != nil {
+				sawErr = p.Err
+			}
+		}
+		if sawErr == nil {
+			t.Fatal("expected stream error on page 2")
+		}
+		members, err := database.ListBoardMembership(context.Background(), 9, false)
+		if err != nil || !reflect.DeepEqual(members, []string{"OLD-1"}) {
+			t.Fatalf("board_issues after mid-stream error = (%v, %v), want [OLD-1] preserved", members, err)
+		}
+		if ts, _ := database.GetLastReconcile(BoardReconcileKey(9)); ts != "" {
+			t.Fatalf("last_reconcile stamped %q despite mid-stream error", ts)
+		}
+
+		// Clean second run persists full membership and stamps cadence.
+		failPage2.Store(false)
+		ch2, err := e.ReconcileBoardWithOptions(context.Background(), 9, "0", []string{"rank"}, ReconcileBoardOptions{
+			UseBoardEndpoint: true,
+		})
+		if err != nil {
+			t.Fatalf("ReconcileBoardWithOptions(clean): %v", err)
+		}
+		for p := range ch2 {
+			if p.Err != nil {
+				t.Fatalf("unexpected clean err: %v", p.Err)
+			}
+		}
+		members2, err := database.ListBoardMembership(context.Background(), 9, false)
+		if err != nil || !reflect.DeepEqual(members2, []string{"TEST-1", "TEST-2"}) {
+			t.Fatalf("board_issues after clean run = (%v, %v), want [TEST-1 TEST-2]", members2, err)
+		}
+		if ts, _ := database.GetLastReconcile(BoardReconcileKey(9)); ts == "" {
+			t.Fatal("expected last_reconcile stamped after clean run")
+		}
+	})
 }

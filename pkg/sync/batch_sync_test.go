@@ -3,7 +3,11 @@ package sync
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 
 	"github.com/sthadka/jai/v8/pkg/config"
@@ -341,5 +345,152 @@ func TestSyncSprints_PrefersBoardScopedSprintIssues(t *testing.T) {
 	_ = st.QueryRow(`SELECT COALESCE(sprint_id, 0) FROM issues WHERE key = 'ENG-2'`).Scan(&s2)
 	if s1 != 11 || s2 != 0 {
 		t.Errorf("sprint_ids = (%d, %d), want (11, 0) (board-scoped intersection)", s1, s2)
+	}
+}
+
+func TestSyncSprints_StoresBoardMetadataWithoutFetchingSubResources(t *testing.T) {
+	var subResourceCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/rest/agile/1.0/board":
+			_, _ = w.Write([]byte(`{
+				"isLast": true,
+				"values": [{
+					"id": 50,
+					"name": "Personal Kanban",
+					"type": "kanban",
+					"favourite": true,
+					"isPrivate": true,
+					"canEdit": true,
+					"location": {"type": "user", "userAccountId": "acct-1"}
+				}]
+			}`))
+		default:
+			subResourceCalls.Add(1)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	database, err := db.Open(filepath.Join(t.TempDir(), "sprints_meta.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer database.Close()
+
+	e := New(database, jira.New(srv.URL, "t@t.com", "tok", 100), &config.Config{})
+	e.SyncSprints(context.Background(), config.SyncSource{Name: "eng", Projects: []string{"ENG"}})
+
+	if subResourceCalls.Load() != 0 {
+		t.Errorf("SyncSprints issued %d unexpected sub-resource/sprint calls for kanban board", subResourceCalls.Load())
+	}
+
+	var locType string
+	var fav, priv, edit int
+	if err := database.ReadDB().QueryRow(`SELECT location_type, favourite, is_private, can_edit FROM boards WHERE id = 50`).Scan(&locType, &fav, &priv, &edit); err != nil {
+		t.Fatalf("query board 50: %v", err)
+	}
+	if locType != "user" || fav != 1 || priv != 1 || edit != 1 {
+		t.Errorf("board 50 = (loc=%q, fav=%d, priv=%d, edit=%d), want (user, 1, 1, 1)", locType, fav, priv, edit)
+	}
+}
+
+func TestSyncBoardMetadata_PersistsSubResourcesToleratesUnsupportedAndPropagatesAuth(t *testing.T) {
+	t.Run("tolerates ErrBoardFeatureUnsupported on quickfilter while syncing others", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/rest/agile/1.0/board/7/configuration":
+				_, _ = w.Write([]byte(`{
+					"id": 7,
+					"name": "Team Board",
+					"type": "kanban",
+					"location": {"type": "project", "projectKeyOrId": "ENG"},
+					"filter": {"id": 555}
+				}`))
+			case "/rest/agile/1.0/board/7/quickfilter":
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"errorMessages":["unsupported on team-managed board"]}`))
+			case "/rest/agile/1.0/board/7/project":
+				_, _ = w.Write([]byte(`{"isLast":true,"values":[{"id":"10001","key":"ENG","name":"Engineering"}]}`))
+			case "/rest/agile/1.0/board/7/epic":
+				_, _ = w.Write([]byte(`{"isLast":true,"values":[{"id":37,"key":"ENG-99","name":"Epic 1","summary":"Sum","done":false,"color":{"key":"color_4"}}]}`))
+			case "/rest/agile/1.0/board/7/features":
+				_, _ = w.Write([]byte(`{"features":[{"boardId":7,"boardFeature":"BACKLOG","featureType":"BASIC","state":"ENABLED","toggleLocked":false}]}`))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+
+		database, err := db.Open(filepath.Join(t.TempDir(), "board_meta.db"))
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer database.Close()
+
+		// Seed existing favourite flag to prove SyncBoardMetadata does not clobber it.
+		if err := database.UpsertBoardsBatch(context.Background(), []db.Board{{
+			ID: 7, Name: "Team Board", Type: "kanban", ProjectKey: "ENG", Favourite: true,
+		}}); err != nil {
+			t.Fatalf("seed board: %v", err)
+		}
+
+		e := New(database, jira.New(srv.URL, "t@t.com", "tok", 100), &config.Config{})
+		if err := e.SyncBoardMetadata(context.Background(), 7); err != nil {
+			t.Fatalf("SyncBoardMetadata: %v", err)
+		}
+
+		var filterID string
+		var fav int
+		if err := database.ReadDB().QueryRow(`SELECT filter_id, favourite FROM boards WHERE id = 7`).Scan(&filterID, &fav); err != nil {
+			t.Fatalf("query board 7: %v", err)
+		}
+		if filterID != "555" || fav != 1 {
+			t.Errorf("board 7 = (filter_id=%q, fav=%d), want (555, 1)", filterID, fav)
+		}
+
+		projs, err := database.ListBoardProjects(context.Background(), 7)
+		if err != nil || len(projs) != 1 || projs[0].ProjectKey != "ENG" {
+			t.Fatalf("projects = (%+v, %v)", projs, err)
+		}
+		epics, err := database.ListBoardEpics(context.Background(), 7)
+		if err != nil || len(epics) != 1 || epics[0].EpicID != 37 {
+			t.Fatalf("epics = (%+v, %v)", epics, err)
+		}
+		feats, err := database.ListBoardFeatures(context.Background(), 7)
+		if err != nil || len(feats) != 1 || feats[0].FeatureKey != "BACKLOG" {
+			t.Fatalf("features = (%+v, %v)", feats, err)
+		}
+	})
+
+	for _, code := range []int{http.StatusUnauthorized, http.StatusForbidden} {
+		t.Run("propagates AuthError "+http.StatusText(code), func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/rest/agile/1.0/board/7/configuration":
+					_, _ = w.Write([]byte(`{"id":7,"name":"B","type":"scrum","filter":{"id":"10"}}`))
+				case "/rest/agile/1.0/board/7/quickfilter":
+					w.WriteHeader(code)
+					_, _ = w.Write([]byte(`{"errorMessages":["denied"]}`))
+				default:
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte(`{"isLast":true,"values":[]}`))
+				}
+			}))
+			defer srv.Close()
+
+			database, err := db.Open(filepath.Join(t.TempDir(), "board_meta_auth.db"))
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			defer database.Close()
+
+			e := New(database, jira.New(srv.URL, "t@t.com", "tok", 100), &config.Config{})
+			err = e.SyncBoardMetadata(context.Background(), 7)
+			var authErr *jira.AuthError
+			if !errors.As(err, &authErr) || authErr.StatusCode != code {
+				t.Fatalf("err = %v, want *jira.AuthError(%d)", err, code)
+			}
+		})
 	}
 }

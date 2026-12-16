@@ -5,7 +5,10 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"iter"
+	"net/http"
 	"strings"
 	"time"
 
@@ -130,17 +133,206 @@ func BoardReconcileKey(boardID int) string {
 	return fmt.Sprintf("board:%d", boardID)
 }
 
+// ReconcileBoardOptions configures Engine.ReconcileBoardWithOptions.
+type ReconcileBoardOptions struct {
+	// UseBoardEndpoint skips board filter JQL resolution and scans directly via
+	// GET /rest/software/1.0/board/{boardID}/issue, capturing authoritative
+	// board membership into board_issues(in_backlog=0).
+	UseBoardEndpoint bool
+}
+
 // ReconcileBoard refreshes ranks/fields for just the issues on one board. It
-// resolves the board's filter JQL (GET board configuration → filter → JQL) and
-// reconciles that subset on demand, tracked under BoardReconcileKey so repeated
-// opens are rate-limited by interval without rescanning the whole project. This
-// is the entry a board view calls when its local rank snapshot may be stale.
+// resolves the board's filter JQL (including Kanban subQuery when present) and
+// reconciles that subset on demand, falling back to the Software 1.0 board
+// issue endpoint when filter resolution returns HTTP 403 or 404.
 func (e *Engine) ReconcileBoard(ctx context.Context, boardID int, interval string, fields []string) (<-chan ReconcileProgress, error) {
-	jql, err := e.client.GetBoardFilterJQL(ctx, boardID)
-	if err != nil {
-		return nil, fmt.Errorf("resolving board %d filter: %w", boardID, err)
+	return e.ReconcileBoardWithOptions(ctx, boardID, interval, fields, ReconcileBoardOptions{})
+}
+
+// ReconcileBoardWithOptions refreshes ranks/fields for one board with optional
+// direct Software 1.0 board-endpoint scanning and membership capture.
+func (e *Engine) ReconcileBoardWithOptions(ctx context.Context, boardID int, interval string, fields []string, opts ReconcileBoardOptions) (<-chan ReconcileProgress, error) {
+	if len(fields) == 0 {
+		ch := make(chan ReconcileProgress)
+		close(ch)
+		return ch, nil
 	}
-	return e.ReconcileScoped(ctx, BoardReconcileKey(boardID), jql, interval, fields)
+
+	if !opts.UseBoardEndpoint {
+		jql, err := e.resolveBoardReconcileJQL(ctx, boardID)
+		if err == nil {
+			return e.ReconcileScoped(ctx, BoardReconcileKey(boardID), jql, interval, fields)
+		}
+		if !isBoardFilterFallbackErr(err) {
+			return nil, fmt.Errorf("resolving board %d filter: %w", boardID, err)
+		}
+		if _, ok := e.client.(jira.BoardSoftwareClient); !ok {
+			return nil, fmt.Errorf("resolving board %d filter: %w", boardID, err)
+		}
+	}
+
+	if _, ok := e.client.(jira.BoardSoftwareClient); !ok {
+		return nil, fmt.Errorf("reconcile board %d: client does not support Software 1.0 board endpoint", boardID)
+	}
+
+	resolved, fieldMap, err := e.resolveReconcileFields(fields)
+	if err != nil {
+		return nil, err
+	}
+
+	ch := make(chan ReconcileProgress, 8)
+	go func() {
+		defer close(ch)
+		if len(resolved) == 0 {
+			return
+		}
+		e.reconcileScan(ctx, reconcileScope{
+			key:              BoardReconcileKey(boardID),
+			interval:         interval,
+			boardID:          boardID,
+			useBoardEndpoint: true,
+		}, resolved, fieldMap, ch)
+	}()
+	return ch, nil
+}
+
+func (e *Engine) resolveBoardReconcileJQL(ctx context.Context, boardID int) (string, error) {
+	if mc, ok := e.client.(jira.BoardMetadataClient); ok {
+		cfg, err := mc.GetBoardConfiguration(ctx, boardID)
+		if err != nil {
+			return "", fmt.Errorf("fetching board %d configuration: %w", boardID, err)
+		}
+		if cfg.Filter.ID == "" {
+			return "", fmt.Errorf("board %d has no backing filter", boardID)
+		}
+		f, err := mc.GetFilter(ctx, string(cfg.Filter.ID))
+		if err != nil {
+			return "", fmt.Errorf("fetching filter %s for board %d: %w", cfg.Filter.ID, boardID, err)
+		}
+		if strings.TrimSpace(f.JQL) == "" {
+			return "", fmt.Errorf("board %d filter %s has empty JQL", boardID, cfg.Filter.ID)
+		}
+		jql := f.JQL
+		if cfg.SubQuery != nil && strings.TrimSpace(cfg.SubQuery.Query) != "" {
+			jql = appendJQLClause(jql, cfg.SubQuery.Query)
+		}
+		return jql, nil
+	}
+	return e.client.GetBoardFilterJQL(ctx, boardID)
+}
+
+// isBoardFilterFallbackErr reports whether a board config/filter lookup failure
+// should fall back to /rest/software/1.0/board/{boardID}/issue: HTTP 403
+// (missing filter permission) or HTTP 404 (filter not accessible). HTTP 401
+// (unauthenticated) MUST NOT fall back.
+func isBoardFilterFallbackErr(err error) bool {
+	var authErr *jira.AuthError
+	if errors.As(err, &authErr) {
+		return authErr.StatusCode == http.StatusForbidden
+	}
+	var apiErr *jira.APIError
+	if errors.As(err, &apiErr) {
+		return apiErr.StatusCode == http.StatusNotFound
+	}
+	return false
+}
+
+// appendJQLClause ANDs clause onto baseJQL while preserving any trailing
+// top-level ORDER BY clause outside the parenthesized filter predicates.
+func appendJQLClause(baseJQL, clause string) string {
+	clausePred, _ := splitTopLevelOrderBy(clause)
+	if clausePred == "" {
+		return strings.TrimSpace(baseJQL)
+	}
+	basePred, orderBy := splitTopLevelOrderBy(baseJQL)
+	var combined string
+	if basePred == "" {
+		combined = "(" + clausePred + ")"
+	} else {
+		combined = fmt.Sprintf("(%s) AND (%s)", basePred, clausePred)
+	}
+	if orderBy != "" {
+		return combined + " " + orderBy
+	}
+	return combined
+}
+
+// splitTopLevelOrderBy splits jql into its filter predicate and optional
+// trailing top-level "ORDER BY ..." clause, ignoring quoted strings and
+// parenthesized subexpressions.
+func splitTopLevelOrderBy(jql string) (predicate, orderBy string) {
+	s := strings.TrimSpace(jql)
+	if s == "" {
+		return "", ""
+	}
+	upper := strings.ToUpper(s)
+	inSingle := false
+	inDouble := false
+	escaped := false
+	depth := 0
+	orderIdx := -1
+
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if (inSingle || inDouble) && c == '\\' {
+			escaped = true
+			continue
+		}
+		if inSingle {
+			if c == '\'' {
+				inSingle = false
+			}
+			continue
+		}
+		if inDouble {
+			if c == '"' {
+				inDouble = false
+			}
+			continue
+		}
+		switch c {
+		case '\'':
+			inSingle = true
+		case '"':
+			inDouble = true
+		case '(':
+			depth++
+		case ')':
+			if depth > 0 {
+				depth--
+			}
+		default:
+			if depth == 0 && strings.HasPrefix(upper[i:], "ORDER") {
+				prevOK := i == 0 || isJQLWordBoundary(s[i-1])
+				if prevOK && i+5 < len(s) && isASCIIWhitespace(s[i+5]) {
+					j := i + 5
+					for j < len(s) && isASCIIWhitespace(s[j]) {
+						j++
+					}
+					if strings.HasPrefix(upper[j:], "BY") && (j+2 == len(s) || isASCIIWhitespace(s[j+2])) {
+						orderIdx = i
+					}
+				}
+			}
+		}
+	}
+
+	if orderIdx < 0 {
+		return s, ""
+	}
+	return strings.TrimSpace(s[:orderIdx]), strings.TrimSpace(s[orderIdx:])
+}
+
+func isASCIIWhitespace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\r'
+}
+
+func isJQLWordBoundary(c byte) bool {
+	return isASCIIWhitespace(c) || c == ')'
 }
 
 // resolveReconcileFields loads the Jira field map and resolves requested column
@@ -260,9 +452,11 @@ func (e *Engine) fetchStoredColumns(keys []string, resolved []reconcileField) (m
 // for that key ("" / "0" = always run). A configured sync source and an
 // on-demand board scope differ only by these three values.
 type reconcileScope struct {
-	key      string
-	baseJQL  string
-	interval string
+	key              string
+	baseJQL          string
+	interval         string
+	boardID          int
+	useBoardEndpoint bool
 }
 
 // reconcileSource reconciles one configured sync source, tracked under its own
@@ -300,21 +494,32 @@ func (e *Engine) reconcileScan(ctx context.Context, sc reconcileScope, resolved 
 		}
 	}
 
-	jql := sc.baseJQL // no "updated >=" filter — that gate is exactly what misses rank changes
-	// Scope the scan to issues that can actually drift silently (default: not
-	// Done). Rank reorders never touch closed issues, so excluding them cuts the
-	// scan without missing corrections.
-	if scope := strings.TrimSpace(e.cfg.Sync.ReconcileScope); scope != "" {
-		jql = fmt.Sprintf("(%s) AND (%s)", jql, scope)
+	var pages iter.Seq2[[]*jira.Issue, error]
+	if sc.useBoardEndpoint {
+		boardClient := e.client.(jira.BoardSoftwareClient)
+		pages = boardClient.StreamBoardIssues(ctx, sc.boardID, jira.SoftwareIssuePageOptions{
+			Fields: scanFields,
+		})
+	} else {
+		jql := sc.baseJQL // no "updated >=" filter — that gate is exactly what misses rank changes
+		// Scope the scan to issues that can actually drift silently (default: not
+		// Done). Rank reorders never touch closed issues, so excluding them cuts the
+		// scan without missing corrections.
+		if scope := strings.TrimSpace(e.cfg.Sync.ReconcileScope); scope != "" {
+			jql = appendJQLClause(jql, scope)
+		}
+		pages = e.client.SearchAll(ctx, jql, scanFields)
 	}
+
 	var scanned int
+	var boardKeys []string
 	var changedKeys []string
 	// Fresh reconcile-field values captured during the scan, keyed by issue key
 	// then Jira field id. Retained so the direct-apply path can write them
 	// without a second network round-trip when the change set exceeds the cap.
 	changedVals := make(map[string]map[string]json.RawMessage)
 
-	for page, err := range e.client.SearchAll(ctx, jql, scanFields) {
+	for page, err := range pages {
 		if err != nil {
 			ch <- ReconcileProgress{Source: sc.key, Fields: cols, Scanned: scanned, Err: err, Done: true}
 			return
@@ -327,6 +532,9 @@ func (e *Engine) reconcileScan(ctx context.Context, sc reconcileScope, resolved 
 		for _, apiIssue := range page {
 			scanned++
 			keys = append(keys, apiIssue.Key)
+			if sc.useBoardEndpoint {
+				boardKeys = append(boardKeys, apiIssue.Key)
+			}
 			var ff map[string]json.RawMessage
 			_ = json.Unmarshal(apiIssue.Fields, &ff)
 			fresh[apiIssue.Key] = ff
@@ -393,6 +601,17 @@ func (e *Engine) reconcileScan(ctx context.Context, sc reconcileScope, resolved 
 		}
 
 		ch <- ReconcileProgress{Source: sc.key, Fields: cols, Scanned: scanned, Changed: len(changedKeys)}
+	}
+
+	// When scanning via /rest/software/1.0/board/{boardID}/issue, persist the
+	// authoritative on-board membership only after the entire stream succeeds.
+	if sc.useBoardEndpoint {
+		if ms, ok := e.db.(db.BoardMembershipStore); ok {
+			if err := ms.ReplaceBoardMembership(ctx, sc.boardID, false, boardKeys); err != nil {
+				ch <- ReconcileProgress{Source: sc.key, Fields: cols, Scanned: scanned, Changed: len(changedKeys), Err: err, Done: true}
+				return
+			}
+		}
 	}
 
 	if len(changedKeys) == 0 {
