@@ -440,13 +440,13 @@ func TestSyncBoardMetadata_PersistsSubResourcesToleratesUnsupportedAndPropagates
 			t.Fatalf("SyncBoardMetadata: %v", err)
 		}
 
-		var filterID string
+		var filterID, locType string
 		var fav int
-		if err := database.ReadDB().QueryRow(`SELECT filter_id, favourite FROM boards WHERE id = 7`).Scan(&filterID, &fav); err != nil {
+		if err := database.ReadDB().QueryRow(`SELECT filter_id, location_type, favourite FROM boards WHERE id = 7`).Scan(&filterID, &locType, &fav); err != nil {
 			t.Fatalf("query board 7: %v", err)
 		}
-		if filterID != "555" || fav != 1 {
-			t.Errorf("board 7 = (filter_id=%q, fav=%d), want (555, 1)", filterID, fav)
+		if filterID != "555" || locType != "project" || fav != 1 {
+			t.Errorf("board 7 = (filter_id=%q, loc=%q, fav=%d), want (555, project, 1)", filterID, locType, fav)
 		}
 
 		projs, err := database.ListBoardProjects(context.Background(), 7)
@@ -460,6 +460,45 @@ func TestSyncBoardMetadata_PersistsSubResourcesToleratesUnsupportedAndPropagates
 		feats, err := database.ListBoardFeatures(context.Background(), 7)
 		if err != nil || len(feats) != 1 || feats[0].FeatureKey != "BACKLOG" {
 			t.Fatalf("features = (%+v, %v)", feats, err)
+		}
+	})
+
+	t.Run("preserves user location_type when configuration omits location", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/rest/agile/1.0/board/8/configuration":
+				_, _ = w.Write([]byte(`{"id":8,"name":"Personal","type":"kanban","filter":{"id":"777"}}`))
+			case "/rest/agile/1.0/board/8/features":
+				_, _ = w.Write([]byte(`{"features":[]}`))
+			default:
+				_, _ = w.Write([]byte(`{"isLast":true,"values":[]}`))
+			}
+		}))
+		defer srv.Close()
+
+		database, err := db.Open(filepath.Join(t.TempDir(), "board_meta_user_loc.db"))
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer database.Close()
+
+		if err := database.UpsertBoardsBatch(context.Background(), []db.Board{{
+			ID: 8, Name: "Personal", Type: "kanban", LocationType: "user", Favourite: true,
+		}}); err != nil {
+			t.Fatalf("seed board 8: %v", err)
+		}
+
+		e := New(database, jira.New(srv.URL, "t@t.com", "tok", 100), &config.Config{})
+		if err := e.SyncBoardMetadata(context.Background(), 8); err != nil {
+			t.Fatalf("SyncBoardMetadata: %v", err)
+		}
+
+		var filterID, locType string
+		if err := database.ReadDB().QueryRow(`SELECT filter_id, location_type FROM boards WHERE id = 8`).Scan(&filterID, &locType); err != nil {
+			t.Fatalf("query board 8: %v", err)
+		}
+		if filterID != "777" || locType != "user" {
+			t.Errorf("board 8 = (filter_id=%q, loc=%q), want (777, user)", filterID, locType)
 		}
 	})
 

@@ -161,7 +161,7 @@ func (e *Engine) syncSprintIssues(ctx context.Context, boardID, sprintID int, sp
 
 func boardLocationType(loc *jira.BoardLocation) string {
 	if loc == nil {
-		return "project"
+		return ""
 	}
 	if t := strings.TrimSpace(loc.Type); t != "" {
 		return t
@@ -169,7 +169,10 @@ func boardLocationType(loc *jira.BoardLocation) string {
 	if loc.UserAccountID != "" && loc.ProjectKey == "" && loc.ProjectID == "" {
 		return "user"
 	}
-	return "project"
+	if loc.ProjectKey != "" || loc.ProjectID != "" || loc.ProjectKeyOrID != "" {
+		return "project"
+	}
+	return ""
 }
 
 // SyncBoardMetadata fetches and persists on-demand board configuration metadata

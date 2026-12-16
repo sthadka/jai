@@ -747,7 +747,14 @@ func TestAppendJQLClause_PreservesOrderBy(t *testing.T) {
 			clause: `statusCategory != Done`,
 			want:   `(project = ENG) AND (statusCategory != Done)`,
 		},
+		{
+			name:   "utf-8 multi-byte characters shrinking on uppercase do not panic or mis-slice",
+			base:   "summary ~ \"İstanbul ııı\" ORDER BY Rank ASC",
+			clause: `fixVersion is EMPTY`,
+			want:   "(summary ~ \"İstanbul ııı\") AND (fixVersion is EMPTY) ORDER BY Rank ASC",
+		},
 	}
+
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := appendJQLClause(tc.base, tc.clause); got != tc.want {

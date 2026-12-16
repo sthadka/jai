@@ -265,7 +265,6 @@ func splitTopLevelOrderBy(jql string) (predicate, orderBy string) {
 	if s == "" {
 		return "", ""
 	}
-	upper := strings.ToUpper(s)
 	inSingle := false
 	inDouble := false
 	escaped := false
@@ -306,14 +305,14 @@ func splitTopLevelOrderBy(jql string) (predicate, orderBy string) {
 				depth--
 			}
 		default:
-			if depth == 0 && strings.HasPrefix(upper[i:], "ORDER") {
+			if depth == 0 && i+5 < len(s) && strings.EqualFold(s[i:i+5], "ORDER") {
 				prevOK := i == 0 || isJQLWordBoundary(s[i-1])
-				if prevOK && i+5 < len(s) && isASCIIWhitespace(s[i+5]) {
+				if prevOK && isASCIIWhitespace(s[i+5]) {
 					j := i + 5
 					for j < len(s) && isASCIIWhitespace(s[j]) {
 						j++
 					}
-					if strings.HasPrefix(upper[j:], "BY") && (j+2 == len(s) || isASCIIWhitespace(s[j+2])) {
+					if j+2 <= len(s) && strings.EqualFold(s[j:j+2], "BY") && (j+2 == len(s) || isASCIIWhitespace(s[j+2])) {
 						orderIdx = i
 					}
 				}
