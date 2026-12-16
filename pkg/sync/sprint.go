@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/sthadka/jai/v8/pkg/config"
+	"github.com/sthadka/jai/v8/pkg/jira"
 	db "github.com/sthadka/jai/v8/pkg/store"
 )
 
@@ -113,7 +114,7 @@ func (e *Engine) syncProjectSprints(ctx context.Context, projectKey string) erro
 		for _, sprint := range sprints {
 			// For active sprints, fetch issue membership and update issues table.
 			if sprint.State == "active" {
-				if err := e.syncSprintIssues(ctx, sprint.ID, sprint.Name); err != nil {
+				if err := e.syncSprintIssues(ctx, board.ID, sprint.ID, sprint.Name); err != nil {
 					e.warnf("warning: syncing issues for sprint %d: %v\n", sprint.ID, err)
 				}
 			}
@@ -123,8 +124,16 @@ func (e *Engine) syncProjectSprints(ctx context.Context, projectKey string) erro
 	return nil
 }
 
-func (e *Engine) syncSprintIssues(ctx context.Context, sprintID int, sprintName string) error {
-	keys, err := e.client.GetSprintIssues(ctx, sprintID)
+func (e *Engine) syncSprintIssues(ctx context.Context, boardID, sprintID int, sprintName string) error {
+	var (
+		keys []string
+		err  error
+	)
+	if sc, ok := e.client.(jira.BoardSoftwareClient); ok {
+		keys, err = sc.GetBoardSprintIssueKeys(ctx, boardID, sprintID)
+	} else {
+		keys, err = e.client.GetSprintIssues(ctx, sprintID)
+	}
 	if err != nil {
 		return fmt.Errorf("fetching sprint issues: %w", err)
 	}
