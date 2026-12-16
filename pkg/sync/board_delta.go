@@ -268,10 +268,9 @@ func (e *Engine) DeltaBoard(ctx context.Context, opts BoardDeltaOptions) (*Board
 	}
 
 	if len(res.SyncedKeys) > 0 {
-		if e.db != nil {
-			_ = e.db.Optimize()
-		}
+		_ = e.db.Optimize()
 		e.emitChange(ChangeEvent{
+
 			Source:  scopeName,
 			Updated: len(res.SyncedKeys),
 			Total:   res.Scanned,

@@ -6,7 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
-	"reflect"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -137,7 +137,7 @@ func TestDeltaBoard_ColdStartIncrementalWatermarkAnd403FilterResilience(t *testi
 
 	// Verify both issues persisted and authoritative board_issues(in_backlog=0) captured.
 	members, err := database.ListBoardMembership(ctx, 42, false)
-	if err != nil || !reflect.DeepEqual(members, []string{"ENG-1", "ENG-2"}) {
+	if err != nil || !slices.Equal(members, []string{"ENG-1", "ENG-2"}) {
 		t.Fatalf("board_issues after cold start = (%v, %v), want [ENG-1 ENG-2]", members, err)
 	}
 	meta1, err := database.GetSyncMeta(BoardDeltaScopeKey(42))
@@ -154,7 +154,7 @@ func TestDeltaBoard_ColdStartIncrementalWatermarkAnd403FilterResilience(t *testi
 	if err != nil {
 		t.Fatalf("DeltaBoard(incremental): %v", err)
 	}
-	if res2.ColdStart || res2.Scanned != 1 || !reflect.DeepEqual(res2.SyncedKeys, []string{"ENG-1"}) {
+	if res2.ColdStart || res2.Scanned != 1 || !slices.Equal(res2.SyncedKeys, []string{"ENG-1"}) {
 		t.Fatalf("incremental result = %+v", res2)
 	}
 	wantIncJQL := `updated >= "2026-06-15 14:28" ORDER BY updated ASC`
@@ -164,7 +164,7 @@ func TestDeltaBoard_ColdStartIncrementalWatermarkAnd403FilterResilience(t *testi
 
 	// Incremental partial-update pass must NOT drop existing board_issues membership!
 	membersAfterInc, err := database.ListBoardMembership(ctx, 42, false)
-	if err != nil || !reflect.DeepEqual(membersAfterInc, []string{"ENG-1", "ENG-2"}) {
+	if err != nil || !slices.Equal(membersAfterInc, []string{"ENG-1", "ENG-2"}) {
 		t.Fatalf("board_issues after incremental = (%v, %v), want [ENG-1 ENG-2] preserved", membersAfterInc, err)
 	}
 
@@ -237,7 +237,7 @@ func TestDeltaBoard_FailedColdStartPreservesColdRetryAndBoardIssues(t *testing.T
 	}
 
 	members, err := database.ListBoardMembership(context.Background(), 99, false)
-	if err != nil || !reflect.DeepEqual(members, []string{"PREV-1"}) {
+	if err != nil || !slices.Equal(members, []string{"PREV-1"}) {
 		t.Errorf("board_issues after failed cold start = (%v, %v), want [PREV-1]", members, err)
 	}
 }
