@@ -121,6 +121,48 @@ func TestBoardDiscovery_SearchGetAndByFilter(t *testing.T) {
 	}
 }
 
+func TestBoardDiscovery_OmitsUnsetOptionalQueryParams(t *testing.T) {
+	var queries []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		queries = append(queries, r.URL.Path+"?"+r.URL.RawQuery)
+		_ = json.NewEncoder(w).Encode(BoardSearchResponse{IsLast: true})
+	}))
+	defer srv.Close()
+
+	c := newTestClient(srv)
+	ctx := context.Background()
+
+	if _, err := c.SearchBoards(ctx, BoardSearchOptions{}); err != nil {
+		t.Fatalf("SearchBoards(zero): %v", err)
+	}
+	if _, err := c.SearchBoards(ctx, BoardSearchOptions{
+		ProjectKeyOrID: "   ",
+		Name:           " ",
+		FilterID:       "\t",
+		OrderBy:        " ",
+		Expand:         "",
+	}); err != nil {
+		t.Fatalf("SearchBoards(whitespace): %v", err)
+	}
+	if _, err := c.GetBoardsByFilterID(ctx, "501", 0, 0); err != nil {
+		t.Fatalf("GetBoardsByFilterID(default): %v", err)
+	}
+
+	want := []string{
+		"/rest/agile/1.0/board?maxResults=50",
+		"/rest/agile/1.0/board?maxResults=50",
+		"/rest/agile/1.0/board/filter/501?maxResults=50",
+	}
+	if len(queries) != len(want) {
+		t.Fatalf("queries = %v, want %v", queries, want)
+	}
+	for i := range want {
+		if queries[i] != want[i] {
+			t.Errorf("query[%d] = %q, want %q", i, queries[i], want[i])
+		}
+	}
+}
+
 func TestBoardConfiguration_DecodingVariants(t *testing.T) {
 	t.Run("scrum board with numeric IDs and field estimation", func(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
