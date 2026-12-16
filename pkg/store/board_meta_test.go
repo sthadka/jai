@@ -71,13 +71,30 @@ func TestBoardsUpsert_PreservesFKAndNonEmptyFilterID(t *testing.T) {
 
 	ctx := context.Background()
 
-	// Seed board with filter_id and user flags, plus a child sprint referencing boards(id) FK.
+	assertBoardRow := func(step, wantName, wantLoc, wantFilter string, wantFav, wantPriv, wantEdit int) {
+		t.Helper()
+		var name, locType, filterID string
+		var fav, priv, canEdit int
+		if err := db.ReadDB().QueryRow(`
+			SELECT name, location_type, filter_id, favourite, is_private, can_edit
+			FROM boards WHERE id = 7`).Scan(&name, &locType, &filterID, &fav, &priv, &canEdit); err != nil {
+			t.Fatalf("%s: query board 7: %v", step, err)
+		}
+		if name != wantName || locType != wantLoc || filterID != wantFilter || fav != wantFav || priv != wantPriv || canEdit != wantEdit {
+			t.Fatalf("%s: board 7 = (%q, %q, %q, fav=%d, priv=%d, edit=%d), want (%q, %q, %q, fav=%d, priv=%d, edit=%d)",
+				step, name, locType, filterID, fav, priv, canEdit,
+				wantName, wantLoc, wantFilter, wantFav, wantPriv, wantEdit)
+		}
+	}
+
+	// Seed board with non-default location_type ("user"), filter_id, and user flags,
+	// plus a child sprint referencing boards(id) FK.
 	if err := db.UpsertBoardsBatch(ctx, []Board{{
 		ID:           7,
 		Name:         "Team Scrum",
 		Type:         "scrum",
 		ProjectKey:   "ENG",
-		LocationType: "project",
+		LocationType: "user",
 		FilterID:     "10042",
 		Favourite:    true,
 		IsPrivate:    false,
@@ -100,27 +117,19 @@ func TestBoardsUpsert_PreservesFKAndNonEmptyFilterID(t *testing.T) {
 	}}); err != nil {
 		t.Fatalf("UpsertBoardsBatch minimal: %v", err)
 	}
+	assertBoardRow("after minimal UpsertBoardsBatch", "Team Scrum Renamed", "user", "10042", 1, 0, 1)
 
-	// Legacy 4-arg UpsertBoard must also preserve filter_id and flags without FK violation.
+	// Legacy 4-arg UpsertBoard must also preserve filter_id, location_type, and flags without FK violation.
 	if err := db.UpsertBoard(7, "Team Scrum Legacy", "scrum", "ENG"); err != nil {
 		t.Fatalf("UpsertBoard: %v", err)
 	}
+	assertBoardRow("after legacy UpsertBoard", "Team Scrum Legacy", "user", "10042", 1, 0, 1)
 
 	// UpsertBoardConfigMeta updates filter_id & location_type without clobbering favourite/can_edit.
-	if err := db.UpsertBoardConfigMeta(ctx, 7, "Team Scrum Final", "scrum", "ENG", "user", "20099"); err != nil {
+	if err := db.UpsertBoardConfigMeta(ctx, 7, "Team Scrum Final", "scrum", "ENG", "project", "20099"); err != nil {
 		t.Fatalf("UpsertBoardConfigMeta: %v", err)
 	}
-
-	var name, locType, filterID string
-	var fav, priv, canEdit int
-	if err := db.ReadDB().QueryRow(`
-		SELECT name, location_type, filter_id, favourite, is_private, can_edit
-		FROM boards WHERE id = 7`).Scan(&name, &locType, &filterID, &fav, &priv, &canEdit); err != nil {
-		t.Fatalf("query board 7: %v", err)
-	}
-	if name != "Team Scrum Final" || locType != "user" || filterID != "20099" || fav != 1 || priv != 0 || canEdit != 1 {
-		t.Errorf("board 7 = (%q, %q, %q, fav=%d, priv=%d, edit=%d)", name, locType, filterID, fav, priv, canEdit)
-	}
+	assertBoardRow("after UpsertBoardConfigMeta", "Team Scrum Final", "project", "20099", 1, 0, 1)
 
 	// Child sprint must still exist (proves ON CONFLICT DO UPDATE, never DELETE+INSERT/REPLACE).
 	var sprintCount int
@@ -219,6 +228,39 @@ func TestBoardMetaRepositories_ReplaceListAndAtomicity(t *testing.T) {
 	if err != nil || len(feats) != 1 || feats[0].FeatureKey != "BACKLOG" || feats[0].State != "DISABLED" || !feats[0].ToggleLocked {
 		t.Fatalf("feats = (%+v, %v)", feats, err)
 	}
+
+	// Empty-slice replacement must clear all rows for board 1 in a single transaction while leaving board 2 intact.
+	if commits := countCommits(t, db, func() {
+		if err := db.ReplaceBoardQuickFilters(ctx, 1, nil); err != nil {
+			t.Fatalf("ReplaceBoardQuickFilters(empty): %v", err)
+		}
+	}); commits != 1 {
+		t.Errorf("ReplaceBoardQuickFilters(empty) commits = %d, want 1", commits)
+	}
+	if emptyQFs, err := db.ListBoardQuickFilters(ctx, 1); err != nil || len(emptyQFs) != 0 {
+		t.Fatalf("board 1 quick filters after empty replace = (%+v, %v), want empty", emptyQFs, err)
+	}
+	if qfs2After, err := db.ListBoardQuickFilters(ctx, 2); err != nil || len(qfs2After) != 1 {
+		t.Fatalf("board 2 quick filters after board 1 clear = (%+v, %v), want 1", qfs2After, err)
+	}
+	if err := db.ReplaceBoardProjects(ctx, 1, nil); err != nil {
+		t.Fatalf("ReplaceBoardProjects(empty): %v", err)
+	}
+	if emptyProjs, err := db.ListBoardProjects(ctx, 1); err != nil || len(emptyProjs) != 0 {
+		t.Fatalf("board 1 projects after empty replace = (%+v, %v), want empty", emptyProjs, err)
+	}
+	if err := db.ReplaceBoardEpics(ctx, 1, nil); err != nil {
+		t.Fatalf("ReplaceBoardEpics(empty): %v", err)
+	}
+	if emptyEpics, err := db.ListBoardEpics(ctx, 1); err != nil || len(emptyEpics) != 0 {
+		t.Fatalf("board 1 epics after empty replace = (%+v, %v), want empty", emptyEpics, err)
+	}
+	if err := db.ReplaceBoardFeatures(ctx, 1, nil); err != nil {
+		t.Fatalf("ReplaceBoardFeatures(empty): %v", err)
+	}
+	if emptyFeats, err := db.ListBoardFeatures(ctx, 1); err != nil || len(emptyFeats) != 0 {
+		t.Fatalf("board 1 features after empty replace = (%+v, %v), want empty", emptyFeats, err)
+	}
 }
 
 func TestBoardMembership_ChunkingBacklogIsolationAndConcurrentReads(t *testing.T) {
@@ -255,14 +297,29 @@ func TestBoardMembership_ChunkingBacklogIsolationAndConcurrentReads(t *testing.T
 		t.Fatalf("got %d board keys, want %d in exact rank order", len(gotBoard), len(boardKeys))
 	}
 
-	// Replace >500 stale board keys down to 2 reversed keys — exercises chunked stale DELETE (>500 bind params).
+	// Replace >500 stale board keys down to 2 reversed keys — exercises chunked stale DELETE (>500 bind params) in 1 tx.
 	shrunk := []string{"ENG-0002", "ENG-0001"}
-	if err := db.ReplaceBoardMembership(ctx, 42, false, shrunk); err != nil {
-		t.Fatalf("ReplaceBoardMembership(shrink >1000 stale): %v", err)
+	if commits := countCommits(t, db, func() {
+		if err := db.ReplaceBoardMembership(ctx, 42, false, shrunk); err != nil {
+			t.Fatalf("ReplaceBoardMembership(shrink >1000 stale): %v", err)
+		}
+	}); commits != 1 {
+		t.Errorf("ReplaceBoardMembership(shrink) commits = %d, want 1", commits)
 	}
 	gotShrunk, err := db.ListBoardMembership(ctx, 42, false)
 	if err != nil || !reflect.DeepEqual(gotShrunk, shrunk) {
 		t.Fatalf("gotShrunk = (%v, %v), want %v", gotShrunk, err, shrunk)
+	}
+
+	// Empty-slice replacement clears board mode without touching backlog mode.
+	if err := db.ReplaceBoardMembership(ctx, 42, false, nil); err != nil {
+		t.Fatalf("ReplaceBoardMembership(empty): %v", err)
+	}
+	if cleared, err := db.ListBoardMembership(ctx, 42, false); err != nil || len(cleared) != 0 {
+		t.Fatalf("board membership after empty replace = (%v, %v), want empty", cleared, err)
+	}
+	if err := db.ReplaceBoardMembership(ctx, 42, false, shrunk); err != nil {
+		t.Fatalf("ReplaceBoardMembership(restore): %v", err)
 	}
 
 	// Backlog mode must remain completely untouched.
