@@ -38,6 +38,18 @@ func TestMoveIssuesToBoard_ValidationBeforeHTTP(t *testing.T) {
 	if calls.Load() != 0 {
 		t.Errorf("HTTP calls = %d, want 0 (validation must run before network)", calls.Load())
 	}
+
+	// Exact 50-issue boundary must be accepted and sent.
+	exactMax := make([]string, MoveIssuesToBoardMaxIssues)
+	for i := range exactMax {
+		exactMax[i] = fmt.Sprintf("ENG-%d", i+1)
+	}
+	if err := c.MoveIssuesToBoard(ctx, 10, MoveIssuesToBoardRequest{Issues: exactMax}); err != nil {
+		t.Fatalf("MoveIssuesToBoard(50): %v", err)
+	}
+	if calls.Load() != 1 {
+		t.Errorf("HTTP calls = %d, want 1 for exact 50-issue boundary", calls.Load())
+	}
 }
 
 func TestMoveIssuesToBoard_204AndPayload(t *testing.T) {
@@ -61,6 +73,10 @@ func TestMoveIssuesToBoard_204AndPayload(t *testing.T) {
 	}
 	if gotMethod != http.MethodPost || gotPath != "/rest/agile/1.0/board/42/issue" {
 		t.Errorf("request = %s %s, want POST /rest/agile/1.0/board/42/issue", gotMethod, gotPath)
+	}
+	rawIssues, ok := gotBody["issues"].([]any)
+	if !ok || len(rawIssues) != 2 || rawIssues[0] != "ENG-1" || rawIssues[1] != "ENG-2" {
+		t.Errorf("issues = %#v, want [ENG-1 ENG-2]", gotBody["issues"])
 	}
 	if gotBody["rankBeforeIssue"] != "ENG-9" {
 		t.Errorf("rankBeforeIssue = %v, want ENG-9", gotBody["rankBeforeIssue"])
@@ -110,6 +126,20 @@ func TestMoveIssuesToBoard_207MultiStatus(t *testing.T) {
 
 		if err := newTestClient(srv).MoveIssuesToBoard(context.Background(), 7, MoveIssuesToBoardRequest{Issues: []string{"ENG-1"}}); err != nil {
 			t.Fatalf("unexpected error: %v", err)
+		}
+	})
+
+	t.Run("207 entry with status 200 and non-empty errors returns MoveIssuesPartialError", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusMultiStatus)
+			_, _ = w.Write([]byte(`{"entries":[{"issueId":1,"issueKey":"ENG-1","status":200,"errors":["rank warning"]}]}`))
+		}))
+		defer srv.Close()
+
+		err := newTestClient(srv).MoveIssuesToBoard(context.Background(), 7, MoveIssuesToBoardRequest{Issues: []string{"ENG-1"}})
+		var partialErr *MoveIssuesPartialError
+		if !errors.As(err, &partialErr) {
+			t.Fatalf("err = %v, want *MoveIssuesPartialError", err)
 		}
 	})
 }
