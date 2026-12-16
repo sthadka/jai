@@ -609,9 +609,7 @@ func TestReconcileBoard_RefreshesScopeAndStampsBoardKey(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.URL.Path == "/rest/agile/1.0/board/7/configuration":
-			json.NewEncoder(w).Encode(jira.BoardConfiguration{Filter: struct {
-				ID string `json:"id"`
-			}{ID: "100"}})
+			json.NewEncoder(w).Encode(jira.BoardConfiguration{Filter: jira.BoardFilterRef{ID: "100"}})
 		case r.URL.Path == "/rest/api/3/filter/100":
 			json.NewEncoder(w).Encode(jira.Filter{JQL: `project = "TEST"`})
 		case strings.HasPrefix(r.URL.Path, "/rest/api/3/search/jql"):

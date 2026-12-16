@@ -2,6 +2,7 @@ package jira
 
 import (
 	"context"
+	"fmt"
 	"net/url"
 	"strconv"
 	"strings"
@@ -88,6 +89,20 @@ type BoardSearchOptions struct {
 	Name string
 	// Type filters by board type ("scrum", "kanban", "simple"). Empty returns all types.
 	Type string
+	// IncludePrivate includes private boards visible to the caller when true.
+	IncludePrivate bool
+	// FilterID filters boards backed by the given saved filter ID.
+	FilterID string
+	// AccountIDLocation filters user-located boards by owner account ID.
+	AccountIDLocation string
+	// ProjectLocation filters project-located boards by project key or ID.
+	ProjectLocation string
+	// NegateLocationFiltering inverts AccountIDLocation / ProjectLocation filtering when true.
+	NegateLocationFiltering bool
+	// OrderBy specifies board sort order (e.g. "name", "-name").
+	OrderBy string
+	// Expand specifies comma-separated fields to expand (e.g. "admins").
+	Expand string
 	// StartAt is the zero-based pagination offset.
 	StartAt int
 	// MaxResults is the page size (default 50, max 50).
@@ -117,6 +132,27 @@ func (c *Client) SearchBoards(ctx context.Context, opts BoardSearchOptions) (*Bo
 	if s := strings.TrimSpace(opts.Type); s != "" {
 		q.Set("type", s)
 	}
+	if opts.IncludePrivate {
+		q.Set("includePrivate", "true")
+	}
+	if s := strings.TrimSpace(opts.FilterID); s != "" {
+		q.Set("filterId", s)
+	}
+	if s := strings.TrimSpace(opts.AccountIDLocation); s != "" {
+		q.Set("accountIdLocation", s)
+	}
+	if s := strings.TrimSpace(opts.ProjectLocation); s != "" {
+		q.Set("projectLocation", s)
+	}
+	if opts.NegateLocationFiltering {
+		q.Set("negateLocationFiltering", "true")
+	}
+	if s := strings.TrimSpace(opts.OrderBy); s != "" {
+		q.Set("orderBy", s)
+	}
+	if s := strings.TrimSpace(opts.Expand); s != "" {
+		q.Set("expand", s)
+	}
 	if opts.StartAt > 0 {
 		q.Set("startAt", strconv.Itoa(opts.StartAt))
 	}
@@ -130,6 +166,41 @@ func (c *Client) SearchBoards(ctx context.Context, opts BoardSearchOptions) (*Bo
 
 	var resp BoardSearchResponse
 	if err := c.get(ctx, "/rest/agile/1.0/board?"+q.Encode(), &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// GetBoard fetches a single Agile board by ID via GET /rest/agile/1.0/board/{boardId}.
+func (c *Client) GetBoard(ctx context.Context, boardID int) (*Board, error) {
+	var board Board
+	if err := c.get(ctx, fmt.Sprintf("/rest/agile/1.0/board/%d", boardID), &board); err != nil {
+		return nil, err
+	}
+	return &board, nil
+}
+
+// GetBoardsByFilterID fetches boards backed by a saved filter via
+// GET /rest/agile/1.0/board/filter/{filterId}.
+func (c *Client) GetBoardsByFilterID(ctx context.Context, filterID string, startAt, maxResults int) (*BoardSearchResponse, error) {
+	fid := strings.TrimSpace(filterID)
+	if fid == "" {
+		return nil, fmt.Errorf("filterID is required")
+	}
+	q := url.Values{}
+	if startAt > 0 {
+		q.Set("startAt", strconv.Itoa(startAt))
+	}
+	if maxResults <= 0 {
+		maxResults = 50
+	} else if maxResults > 50 {
+		maxResults = 50
+	}
+	q.Set("maxResults", strconv.Itoa(maxResults))
+
+	var resp BoardSearchResponse
+	path := fmt.Sprintf("/rest/agile/1.0/board/filter/%s?%s", url.PathEscape(fid), q.Encode())
+	if err := c.get(ctx, path, &resp); err != nil {
 		return nil, err
 	}
 	return &resp, nil

@@ -797,15 +797,15 @@ func (c *Client) GetBoards(ctx context.Context, projectKey string) ([]Board, err
 // scanning the whole project — the global LexoRank values of the board's issue
 // subset fully determine their on-board ordering.
 func (c *Client) GetBoardFilterJQL(ctx context.Context, boardID int) (string, error) {
-	var cfg BoardConfiguration
-	if err := c.get(ctx, fmt.Sprintf("/rest/agile/1.0/board/%d/configuration", boardID), &cfg); err != nil {
+	cfg, err := c.GetBoardConfiguration(ctx, boardID)
+	if err != nil {
 		return "", fmt.Errorf("fetching board %d configuration: %w", boardID, err)
 	}
 	if cfg.Filter.ID == "" {
 		return "", fmt.Errorf("board %d has no backing filter", boardID)
 	}
-	var f Filter
-	if err := c.get(ctx, fmt.Sprintf("/rest/api/3/filter/%s", cfg.Filter.ID), &f); err != nil {
+	f, err := c.GetFilter(ctx, string(cfg.Filter.ID))
+	if err != nil {
 		return "", fmt.Errorf("fetching filter %s for board %d: %w", cfg.Filter.ID, boardID, err)
 	}
 	if strings.TrimSpace(f.JQL) == "" {
