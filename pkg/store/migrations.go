@@ -805,6 +805,92 @@ var migrations = []migration{
 			return nil
 		},
 	},
+	{
+		version:     30,
+		description: "extend boards metadata columns and add board_quick_filters, board_projects, board_epics, board_features, board_issues tables",
+		up: func(tx *sql.Tx) error {
+			boardCols := []struct {
+				name string
+				typ  string
+			}{
+				{"location_type", "TEXT NOT NULL DEFAULT 'project'"},
+				{"filter_id", "TEXT NOT NULL DEFAULT ''"},
+				{"favourite", "INTEGER NOT NULL DEFAULT 0"},
+				{"is_private", "INTEGER NOT NULL DEFAULT 0"},
+				{"can_edit", "INTEGER NOT NULL DEFAULT 0"},
+			}
+			for _, col := range boardCols {
+				if err := addColumnIfNotExists(tx, "boards", col.name, col.typ); err != nil {
+					return fmt.Errorf("adding boards.%s: %w", col.name, err)
+				}
+			}
+
+			stmts := []string{
+				`CREATE TABLE IF NOT EXISTS board_quick_filters (
+					board_id    INTEGER NOT NULL,
+					filter_id   INTEGER NOT NULL,
+					name        TEXT    NOT NULL,
+					jql         TEXT    NOT NULL,
+					description TEXT    NOT NULL DEFAULT '',
+					position    INTEGER NOT NULL DEFAULT 0,
+					synced_at   DATETIME NOT NULL DEFAULT (datetime('now')),
+					PRIMARY KEY (board_id, filter_id)
+				)`,
+				`CREATE INDEX IF NOT EXISTS idx_board_quick_filters_board_pos
+					ON board_quick_filters(board_id, position)`,
+
+				`CREATE TABLE IF NOT EXISTS board_projects (
+					board_id     INTEGER NOT NULL,
+					project_key  TEXT    NOT NULL,
+					project_id   TEXT    NOT NULL DEFAULT '',
+					project_name TEXT    NOT NULL DEFAULT '',
+					synced_at    DATETIME NOT NULL DEFAULT (datetime('now')),
+					PRIMARY KEY (board_id, project_key)
+				)`,
+
+				`CREATE TABLE IF NOT EXISTS board_epics (
+					board_id   INTEGER NOT NULL,
+					epic_id    INTEGER NOT NULL,
+					epic_key   TEXT    NOT NULL,
+					name       TEXT    NOT NULL DEFAULT '',
+					summary    TEXT    NOT NULL DEFAULT '',
+					color_key  TEXT    NOT NULL DEFAULT '',
+					done       INTEGER NOT NULL DEFAULT 0,
+					synced_at  DATETIME NOT NULL DEFAULT (datetime('now')),
+					PRIMARY KEY (board_id, epic_id)
+				)`,
+				`CREATE INDEX IF NOT EXISTS idx_board_epics_board_key
+					ON board_epics(board_id, epic_key)`,
+
+				`CREATE TABLE IF NOT EXISTS board_features (
+					board_id      INTEGER NOT NULL,
+					feature_key   TEXT    NOT NULL,
+					feature_type  TEXT    NOT NULL DEFAULT '',
+					state         TEXT    NOT NULL,
+					toggle_locked INTEGER NOT NULL DEFAULT 0,
+					synced_at     DATETIME NOT NULL DEFAULT (datetime('now')),
+					PRIMARY KEY (board_id, feature_key)
+				)`,
+
+				`CREATE TABLE IF NOT EXISTS board_issues (
+					board_id   INTEGER NOT NULL,
+					issue_key  TEXT    NOT NULL,
+					in_backlog INTEGER NOT NULL DEFAULT 0,
+					board_rank INTEGER NOT NULL DEFAULT 0,
+					synced_at  DATETIME NOT NULL DEFAULT (datetime('now')),
+					PRIMARY KEY (board_id, issue_key, in_backlog)
+				)`,
+				`CREATE INDEX IF NOT EXISTS idx_board_issues_board_mode_rank
+					ON board_issues(board_id, in_backlog, board_rank)`,
+			}
+			for _, s := range stmts {
+				if _, err := tx.Exec(s); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
+	},
 }
 
 // issuesKeyRenameTrigger cascades a key change (issue moved project, or project

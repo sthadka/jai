@@ -9,7 +9,50 @@ import (
 
 const (
 	upsertBoardSQL = `INSERT INTO boards (id, name, type, project_key, synced_at) VALUES (?, ?, ?, ?, ?)
-		ON CONFLICT(id) DO UPDATE SET name = excluded.name, type = excluded.type, project_key = excluded.project_key, synced_at = excluded.synced_at`
+		ON CONFLICT(id) DO UPDATE SET
+			name = excluded.name,
+			type = excluded.type,
+			project_key = excluded.project_key,
+			synced_at = excluded.synced_at
+		WHERE boards.name IS NOT excluded.name
+		   OR boards.type IS NOT excluded.type
+		   OR boards.project_key IS NOT excluded.project_key`
+
+	upsertBoardBatchSQL = `INSERT INTO boards (id, name, type, project_key, location_type, filter_id, favourite, is_private, can_edit, synced_at)
+		VALUES (?, ?, ?, ?, COALESCE(NULLIF(?, ''), 'project'), ?, ?, ?, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET
+			name = CASE WHEN excluded.name <> '' THEN excluded.name ELSE boards.name END,
+			type = CASE WHEN excluded.type <> '' THEN excluded.type ELSE boards.type END,
+			project_key = CASE WHEN excluded.project_key <> '' THEN excluded.project_key ELSE boards.project_key END,
+			location_type = CASE WHEN ? <> '' THEN ? ELSE boards.location_type END,
+			filter_id = CASE WHEN excluded.filter_id <> '' THEN excluded.filter_id ELSE boards.filter_id END,
+			favourite = excluded.favourite,
+			is_private = excluded.is_private,
+			can_edit = excluded.can_edit,
+			synced_at = excluded.synced_at
+		WHERE boards.name IS NOT (CASE WHEN excluded.name <> '' THEN excluded.name ELSE boards.name END)
+		   OR boards.type IS NOT (CASE WHEN excluded.type <> '' THEN excluded.type ELSE boards.type END)
+		   OR boards.project_key IS NOT (CASE WHEN excluded.project_key <> '' THEN excluded.project_key ELSE boards.project_key END)
+		   OR boards.location_type IS NOT (CASE WHEN ? <> '' THEN ? ELSE boards.location_type END)
+		   OR boards.filter_id IS NOT (CASE WHEN excluded.filter_id <> '' THEN excluded.filter_id ELSE boards.filter_id END)
+		   OR boards.favourite IS NOT excluded.favourite
+		   OR boards.is_private IS NOT excluded.is_private
+		   OR boards.can_edit IS NOT excluded.can_edit`
+
+	upsertBoardConfigMetaSQL = `INSERT INTO boards (id, name, type, project_key, location_type, filter_id, synced_at)
+		VALUES (?, ?, ?, ?, COALESCE(NULLIF(?, ''), 'project'), ?, ?)
+		ON CONFLICT(id) DO UPDATE SET
+			name = CASE WHEN excluded.name <> '' THEN excluded.name ELSE boards.name END,
+			type = CASE WHEN excluded.type <> '' THEN excluded.type ELSE boards.type END,
+			project_key = CASE WHEN excluded.project_key <> '' THEN excluded.project_key ELSE boards.project_key END,
+			location_type = CASE WHEN ? <> '' THEN ? ELSE boards.location_type END,
+			filter_id = CASE WHEN excluded.filter_id <> '' THEN excluded.filter_id ELSE boards.filter_id END,
+			synced_at = excluded.synced_at
+		WHERE boards.name IS NOT (CASE WHEN excluded.name <> '' THEN excluded.name ELSE boards.name END)
+		   OR boards.type IS NOT (CASE WHEN excluded.type <> '' THEN excluded.type ELSE boards.type END)
+		   OR boards.project_key IS NOT (CASE WHEN excluded.project_key <> '' THEN excluded.project_key ELSE boards.project_key END)
+		   OR boards.location_type IS NOT (CASE WHEN ? <> '' THEN ? ELSE boards.location_type END)
+		   OR boards.filter_id IS NOT (CASE WHEN excluded.filter_id <> '' THEN excluded.filter_id ELSE boards.filter_id END)`
 
 	upsertSprintSQL = `INSERT INTO sprints (id, board_id, name, state, start_date, end_date, complete_date, goal, synced_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET board_id = excluded.board_id, name = excluded.name, state = excluded.state,
@@ -18,10 +61,15 @@ const (
 
 // Board represents a Jira Agile board row for batched upserts.
 type Board struct {
-	ID         int
-	Name       string
-	Type       string
-	ProjectKey string
+	ID           int
+	Name         string
+	Type         string
+	ProjectKey   string
+	LocationType string
+	FilterID     string
+	Favourite    bool
+	IsPrivate    bool
+	CanEdit      bool
 }
 
 // Sprint represents a Jira Agile sprint row for batched upserts.
@@ -77,7 +125,7 @@ func (db *DB) UpsertBoardsBatch(ctx context.Context, boards []Board) error {
 	}
 	defer tx.Rollback()
 
-	stmt, err := tx.PrepareContext(ctx, upsertBoardSQL)
+	stmt, err := tx.PrepareContext(ctx, upsertBoardBatchSQL)
 	if err != nil {
 		return fmt.Errorf("prepare boards batch stmt: %w", err)
 	}
@@ -85,7 +133,14 @@ func (db *DB) UpsertBoardsBatch(ctx context.Context, boards []Board) error {
 
 	now := time.Now().UTC().Format(time.RFC3339)
 	for _, b := range boards {
-		if _, err := stmt.ExecContext(ctx, b.ID, b.Name, b.Type, b.ProjectKey, now); err != nil {
+		locType := strings.TrimSpace(b.LocationType)
+		filterID := strings.TrimSpace(b.FilterID)
+		if _, err := stmt.ExecContext(ctx,
+			b.ID, b.Name, b.Type, b.ProjectKey,
+			locType, filterID, boolToInt(b.Favourite), boolToInt(b.IsPrivate), boolToInt(b.CanEdit), now,
+			locType, locType,
+			locType, locType,
+		); err != nil {
 			return fmt.Errorf("upsert board %d: %w", b.ID, err)
 		}
 	}
