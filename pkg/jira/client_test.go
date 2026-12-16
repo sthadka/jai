@@ -414,9 +414,8 @@ func TestGetBoardFilterJQL(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/rest/agile/1.0/board/7/configuration":
-			json.NewEncoder(w).Encode(BoardConfiguration{Filter: struct {
-				ID string `json:"id"`
-			}{ID: "100"}})
+			json.NewEncoder(w).Encode(BoardConfiguration{Filter: BoardFilterRef{ID: "100"}})
+
 		case "/rest/api/3/filter/100":
 			json.NewEncoder(w).Encode(Filter{JQL: "project = TEST ORDER BY Rank ASC"})
 		default:

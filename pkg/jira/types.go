@@ -714,14 +714,33 @@ type BoardResponse struct {
 	IsLast     bool    `json:"isLast,omitempty"`
 }
 
+// BoardLocation describes the project or user container of a Jira Agile board.
+// Fields cover both /rest/agile/1.0/board and /configuration responses.
+type BoardLocation struct {
+	Type           string `json:"type,omitempty"`
+	ID             FlexID `json:"id,omitempty"`
+	Key            string `json:"key,omitempty"`
+	ProjectID      FlexID `json:"projectId,omitempty"`
+	ProjectKey     string `json:"projectKey,omitempty"`
+	ProjectKeyOrID string `json:"projectKeyOrId,omitempty"`
+	ProjectName    string `json:"projectName,omitempty"`
+	ProjectTypeKey string `json:"projectTypeKey,omitempty"`
+	DisplayName    string `json:"displayName,omitempty"`
+	Name           string `json:"name,omitempty"`
+	AvatarURI      string `json:"avatarURI,omitempty"`
+	UserAccountID  string `json:"userAccountId,omitempty"`
+	UserID         FlexID `json:"userId,omitempty"`
+}
+
 // Board represents a Jira Agile board.
 type Board struct {
-	ID       int    `json:"id"`
-	Name     string `json:"name"`
-	Type     string `json:"type"`
-	Location *struct {
-		ProjectKey string `json:"projectKey"`
-	} `json:"location"`
+	ID        int            `json:"id"`
+	Name      string         `json:"name"`
+	Type      string         `json:"type"`
+	Favourite bool           `json:"favourite,omitempty"`
+	CanEdit   bool           `json:"canEdit,omitempty"`
+	IsPrivate bool           `json:"isPrivate,omitempty"`
+	Location  *BoardLocation `json:"location,omitempty"`
 }
 
 // SprintResponse is the response from GET /rest/agile/1.0/board/{boardId}/sprint.
@@ -751,19 +770,90 @@ type SprintIssuesResponse struct {
 	Issues     []*Issue `json:"issues"`
 }
 
-// BoardConfiguration is the subset of GET /rest/agile/1.0/board/{id}/configuration
-// we need: every board is backed by a saved filter whose JQL defines which
-// issues appear on it.
+// BoardConfiguration represents the response from GET /rest/agile/1.0/board/{boardId}/configuration.
 type BoardConfiguration struct {
-	Filter struct {
-		ID string `json:"id"`
-	} `json:"filter"`
+	ID           int                 `json:"id"`
+	Name         string              `json:"name"`
+	Type         string              `json:"type"`
+	Location     *BoardLocation      `json:"location,omitempty"`
+	Filter       BoardFilterRef      `json:"filter"`
+	SubQuery     *BoardSubQuery      `json:"subQuery,omitempty"`
+	ColumnConfig BoardColumnConfig   `json:"columnConfig"`
+	Estimation   *BoardEstimation    `json:"estimation,omitempty"`
+	Ranking      *BoardRankingConfig `json:"ranking,omitempty"`
 }
 
-// Filter is the subset of GET /rest/api/3/filter/{id} we need: the JQL that
-// defines the filter's issue set.
+// BoardFilterRef references the saved filter backing a board.
+type BoardFilterRef struct {
+	ID   FlexID `json:"id"`
+	Self string `json:"self,omitempty"`
+}
+
+// BoardSubQuery holds the Kanban board sub-query JQL clause.
+type BoardSubQuery struct {
+	Query string `json:"query"`
+}
+
+// BoardColumnConfig holds the board's column layout and WIP constraint mode.
+type BoardColumnConfig struct {
+	ConstraintType string              `json:"constraintType,omitempty"`
+	Columns        []BoardConfigColumn `json:"columns"`
+}
+
+// BoardConfigColumn describes one board column, its WIP bounds, and mapped statuses.
+type BoardConfigColumn struct {
+	Name     string                 `json:"name"`
+	Min      *int                   `json:"min,omitempty"`
+	Max      *int                   `json:"max,omitempty"`
+	Statuses []BoardConfigStatusRef `json:"statuses"`
+}
+
+// BoardConfigStatusRef identifies a Jira status mapped to a board column.
+type BoardConfigStatusRef struct {
+	ID   FlexID `json:"id"`
+	Self string `json:"self,omitempty"`
+}
+
+// BoardEstimation describes how issues are estimated on a board.
+type BoardEstimation struct {
+	Type  string                `json:"type"`
+	Field *BoardEstimationField `json:"field,omitempty"`
+}
+
+// BoardEstimationField identifies the custom field used for board estimation.
+type BoardEstimationField struct {
+	FieldID     string `json:"fieldId"`
+	DisplayName string `json:"displayName"`
+}
+
+// BoardRankingConfig identifies the custom field storing board LexoRank values.
+type BoardRankingConfig struct {
+	RankCustomFieldID int64 `json:"rankCustomFieldId"`
+}
+
+// UnmarshalJSON accepts rankCustomFieldId as either a JSON number or quoted string.
+func (r *BoardRankingConfig) UnmarshalJSON(b []byte) error {
+	var raw struct {
+		RankCustomFieldID FlexID `json:"rankCustomFieldId"`
+	}
+	if err := json.Unmarshal(b, &raw); err != nil {
+		return err
+	}
+	v, err := parseFlexInt64(raw.RankCustomFieldID)
+	if err != nil {
+		return fmt.Errorf("board ranking rankCustomFieldId: %w", err)
+	}
+	r.RankCustomFieldID = v
+	return nil
+}
+
+// Filter represents a Jira saved filter from GET /rest/api/3/filter/{id}.
 type Filter struct {
-	JQL string `json:"jql"`
+	ID          FlexID `json:"id,omitempty"`
+	Name        string `json:"name,omitempty"`
+	JQL         string `json:"jql"`
+	Description string `json:"description,omitempty"`
+	Favourite   bool   `json:"favourite,omitempty"`
 }
 
 // DevInfoResponse is the response from GET /rest/dev-status/latest/issue/detail.
