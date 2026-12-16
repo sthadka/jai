@@ -1,5 +1,22 @@
 # Changelog
 
+## [8.2.0](https://github.com/sthadka/jai/compare/v8.1.0...v8.2.0) (2026-12-16)
+
+
+### Features
+
+* **jira,sync:** migrate sprint issues to token-paginated Software 1.0 API ([4cbac6b](https://github.com/sthadka/jai/commit/4cbac6b2bde767d05dc4a29358b4b4ac2b1235f1))
+* **jira:** add board discovery, full configuration, filter, and context sub-resource APIs ([d7b2d08](https://github.com/sthadka/jai/commit/d7b2d0859ef31c6ad391d03602bb14cf14309fb9))
+* **jira:** add MoveIssuesToBoard write helper with 50-issue validation and 207 handling ([1004a25](https://github.com/sthadka/jai/commit/1004a25334d211403c1c5bb69b8611ab1457b928))
+* **store:** add schema v30 and board metadata/membership repositories ([cf7c0b5](https://github.com/sthadka/jai/commit/cf7c0b538b33a74c2f8009111857256eb62446cb))
+* **sync:** add incremental board-scoped delta sync (DeltaBoard) ([da92471](https://github.com/sthadka/jai/commit/da92471df29c8bab8692fb0b783eae88d64e7a3e))
+* **sync:** add Kanban subQuery/Software 1.0 fallback to ReconcileBoard and on-demand SyncBoardMetadata ([53cb4f5](https://github.com/sthadka/jai/commit/53cb4f5db5bf66303089e76ee293df2e980e1fe8))
+
+
+### Bug Fixes
+
+* **sync:** avoid UTF-8 slice panic in splitTopLevelOrderBy and preserve board location_type when omitted ([0023568](https://github.com/sthadka/jai/commit/0023568bd81980ca7673f453ec27c64567a2ff11))
+
 ## [8.1.0](https://github.com/sthadka/jai/compare/v8.0.0...v8.1.0) (2026-12-15)
 
 
