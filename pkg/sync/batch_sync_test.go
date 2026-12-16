@@ -284,3 +284,62 @@ func TestDiscoverFieldsProjectsAndDevInfo_UseBatchedPaths(t *testing.T) {
 		t.Errorf("devLinksBatchCalls = %d, want 1", st.devLinksBatchCalls)
 	}
 }
+
+type softwareBoardMockClient struct {
+	*batchMockClient
+	jira.BoardSoftwareClient
+	boardSprintKeys  map[[2]int][]string
+	boardSprintCalls [][2]int
+	legacySprintCall int
+}
+
+func (m *softwareBoardMockClient) GetSprintIssues(_ context.Context, sprintID int) ([]string, error) {
+	m.legacySprintCall++
+	return m.batchMockClient.GetSprintIssues(context.Background(), sprintID)
+}
+
+func (m *softwareBoardMockClient) GetBoardSprintIssueKeys(_ context.Context, boardID, sprintID int) ([]string, error) {
+	m.boardSprintCalls = append(m.boardSprintCalls, [2]int{boardID, sprintID})
+	return m.boardSprintKeys[[2]int{boardID, sprintID}], nil
+}
+
+func TestSyncSprints_PrefersBoardScopedSprintIssues(t *testing.T) {
+	st := openCountingStore(t)
+	for _, k := range []string{"ENG-1", "ENG-2"} {
+		if err := st.UpsertIssue(&db.Issue{Key: k, Project: "ENG", Summary: k, RawJSON: "{}"}, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	client := &softwareBoardMockClient{
+		batchMockClient: &batchMockClient{
+			boards: []jira.Board{{ID: 77, Name: "Scrum", Type: "scrum"}},
+			sprints: map[int][]jira.Sprint{
+				77: {{ID: 11, Name: "Sprint 2", State: "active"}},
+			},
+			sprintIssues: map[int][]string{
+				11: {"ENG-1", "ENG-2"},
+			},
+		},
+		boardSprintKeys: map[[2]int][]string{
+			{77, 11}: {"ENG-1"},
+		},
+	}
+
+	e := New(st, client, &config.Config{})
+	e.SyncSprints(context.Background(), config.SyncSource{Name: "eng", Projects: []string{"ENG"}})
+
+	if client.legacySprintCall != 0 {
+		t.Errorf("legacy GetSprintIssues called %d times, want 0", client.legacySprintCall)
+	}
+	if len(client.boardSprintCalls) != 1 || client.boardSprintCalls[0] != [2]int{77, 11} {
+		t.Errorf("boardSprintCalls = %v, want [[77 11]]", client.boardSprintCalls)
+	}
+
+	var s1, s2 int
+	_ = st.QueryRow(`SELECT COALESCE(sprint_id, 0) FROM issues WHERE key = 'ENG-1'`).Scan(&s1)
+	_ = st.QueryRow(`SELECT COALESCE(sprint_id, 0) FROM issues WHERE key = 'ENG-2'`).Scan(&s2)
+	if s1 != 11 || s2 != 0 {
+		t.Errorf("sprint_ids = (%d, %d), want (11, 0) (board-scoped intersection)", s1, s2)
+	}
+}

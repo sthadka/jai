@@ -63,21 +63,18 @@ func TestGetSprintsAndSprintIssuesPagination(t *testing.T) {
 					Values:     []Sprint{{ID: 3, Name: "S3"}},
 				})
 			}
-		case "/rest/agile/1.0/sprint/1/issue":
+		case "/rest/software/1.0/sprint/1/issue":
 			issueCalls.Add(1)
-			if startAt == "0" {
-				_ = json.NewEncoder(w).Encode(SprintIssuesResponse{
-					StartAt:    0,
-					MaxResults: 2,
-					Total:      3,
-					Issues:     []*Issue{{Key: "A-1"}, {Key: "A-2"}},
+			if r.URL.Query().Get("nextPageToken") == "" {
+				_ = json.NewEncoder(w).Encode(SoftwareIssuePage{
+					NextPageToken: "page-2",
+					IsLast:        false,
+					Issues:        []*Issue{{Key: "A-1"}, {Key: "A-2"}},
 				})
 			} else {
-				_ = json.NewEncoder(w).Encode(SprintIssuesResponse{
-					StartAt:    2,
-					MaxResults: 2,
-					Total:      3,
-					Issues:     []*Issue{{Key: "A-3"}},
+				_ = json.NewEncoder(w).Encode(SoftwareIssuePage{
+					IsLast: true,
+					Issues: []*Issue{{Key: "A-3"}},
 				})
 			}
 		default:

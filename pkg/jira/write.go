@@ -154,7 +154,7 @@ func (c *Client) del(ctx context.Context, path string) error {
 		if authErr := authError(resp.StatusCode, b); authErr != nil {
 			return authErr
 		}
-		return fmt.Errorf("jira DELETE %s: %d %s", path, resp.StatusCode, string(b))
+		return &APIError{StatusCode: resp.StatusCode, Method: http.MethodDelete, Path: path, Body: string(b)}
 	}
 	return nil
 }
@@ -174,7 +174,7 @@ func (c *Client) put(ctx context.Context, path string, body interface{}) error {
 		if authErr := authError(resp.StatusCode, b); authErr != nil {
 			return authErr
 		}
-		return fmt.Errorf("jira PUT %s: %d %s", path, resp.StatusCode, string(b))
+		return &APIError{StatusCode: resp.StatusCode, Method: http.MethodPut, Path: path, Body: string(b)}
 	}
 	return nil
 }
@@ -194,7 +194,8 @@ func (c *Client) post(ctx context.Context, path string, body interface{}) error 
 		if authErr := authError(resp.StatusCode, b); authErr != nil {
 			return authErr
 		}
-		return fmt.Errorf("jira POST %s: %d %s", path, resp.StatusCode, string(b))
+		return &APIError{StatusCode: resp.StatusCode, Method: http.MethodPost, Path: path, Body: string(b)}
+
 	}
 	return nil
 }

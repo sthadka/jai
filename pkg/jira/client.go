@@ -45,6 +45,22 @@ func authError(statusCode int, body []byte) error {
 	return nil
 }
 
+// APIError indicates Jira returned a non-2xx HTTP response other than 401/403
+// (which return *AuthError). Callers can inspect StatusCode via errors.As.
+type APIError struct {
+	StatusCode int
+	Method     string
+	Path       string
+	Body       string
+}
+
+func (e *APIError) Error() string {
+	if e.Method != "" && e.Path != "" {
+		return fmt.Sprintf("jira %s %s: %d %s", e.Method, e.Path, e.StatusCode, e.Body)
+	}
+	return fmt.Sprintf("jira API error %d: %s", e.StatusCode, e.Body)
+}
+
 // RateLimiter throttles outbound Jira requests. *golang.org/x/time/rate.Limiter
 // satisfies it; embedders may supply their own (e.g. a shared cross-client
 // limiter) via NewWithClient's options.
@@ -324,7 +340,7 @@ func (c *Client) get(ctx context.Context, path string, out interface{}) error {
 		if authErr := authError(resp.StatusCode, body); authErr != nil {
 			return authErr
 		}
-		return fmt.Errorf("jira API error %d: %s", resp.StatusCode, string(body))
+		return &APIError{StatusCode: resp.StatusCode, Body: string(body)}
 	}
 
 	return json.NewDecoder(resp.Body).Decode(out)
@@ -347,7 +363,7 @@ func (c *Client) postDecode(ctx context.Context, path string, in, out interface{
 		if authErr := authError(resp.StatusCode, body); authErr != nil {
 			return authErr
 		}
-		return fmt.Errorf("jira API error %d: %s", resp.StatusCode, string(body))
+		return &APIError{StatusCode: resp.StatusCode, Body: string(body)}
 	}
 
 	return json.NewDecoder(resp.Body).Decode(out)
@@ -817,25 +833,10 @@ func (c *Client) GetSprints(ctx context.Context, boardID int) ([]Sprint, error) 
 	return all, nil
 }
 
-// GetSprintIssues fetches all issue keys in a sprint from the Agile API.
+// GetSprintIssues fetches all issue keys in a sprint via the token-paginated
+// Software 1.0 API (GET /rest/software/1.0/sprint/{sprintId}/issue).
 func (c *Client) GetSprintIssues(ctx context.Context, sprintID int) ([]string, error) {
-	var keys []string
-	startAt := 0
-	for {
-		path := fmt.Sprintf("/rest/agile/1.0/sprint/%d/issue?fields=key&startAt=%d&maxResults=100", sprintID, startAt)
-		var resp SprintIssuesResponse
-		if err := c.get(ctx, path, &resp); err != nil {
-			return nil, err
-		}
-		for _, issue := range resp.Issues {
-			keys = append(keys, issue.Key)
-		}
-		if len(resp.Issues) == 0 || (resp.Total > 0 && startAt+len(resp.Issues) >= resp.Total) || (resp.Total == 0 && len(resp.Issues) < 100) {
-			break
-		}
-		startAt += len(resp.Issues)
-	}
-	return keys, nil
+	return c.getSoftwareIssueKeysAll(ctx, fmt.Sprintf("/rest/software/1.0/sprint/%d/issue", sprintID))
 }
 
 // GetDevInfo fetches development information for an issue from the dev-status API.
