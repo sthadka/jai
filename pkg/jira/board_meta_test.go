@@ -131,6 +131,38 @@ func TestBoardMeta_SubResourcesPaginationAndDecoding(t *testing.T) {
 	}
 }
 
+func TestBoardMeta_OmitsNilOptionalFilterParams(t *testing.T) {
+	var seen []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen = append(seen, r.URL.Path+"?"+r.URL.RawQuery)
+		_, _ = w.Write([]byte(`{"startAt":0,"maxResults":50,"isLast":true,"values":[]}`))
+	}))
+	defer srv.Close()
+
+	c := newTestClient(srv)
+	ctx := context.Background()
+
+	if _, err := c.GetBoardEpics(ctx, 7, nil); err != nil {
+		t.Fatalf("GetBoardEpics(nil): %v", err)
+	}
+	if _, err := c.GetBoardVersions(ctx, 7, nil); err != nil {
+		t.Fatalf("GetBoardVersions(nil): %v", err)
+	}
+
+	want := []string{
+		"/rest/agile/1.0/board/7/epic?maxResults=50&startAt=0",
+		"/rest/agile/1.0/board/7/version?maxResults=50&startAt=0",
+	}
+	if len(seen) != len(want) {
+		t.Fatalf("seen = %v, want %v", seen, want)
+	}
+	for i := range want {
+		if seen[i] != want[i] {
+			t.Errorf("request[%d] = %q, want %q", i, seen[i], want[i])
+		}
+	}
+}
+
 func TestBoardMeta_UnsupportedAndAuthErrorSemantics(t *testing.T) {
 	for _, code := range []int{http.StatusBadRequest, http.StatusNotFound} {
 		t.Run("unsupported "+http.StatusText(code), func(t *testing.T) {
